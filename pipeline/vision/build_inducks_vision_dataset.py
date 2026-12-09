@@ -185,7 +185,7 @@ def build_dataset(
 ) -> dict:
     """Collecte les scans mono-personnage (c + i <= 1 page) depuis Inducks en parallèle et incrémentalement."""
     conn = sqlite3.connect(str(db_path))
-    stats = {"downloaded": 0, "cached": 0, "skipped_bw": 0, "errors": 0, "planned": 0}
+    stats = {"downloaded": 0, "cached": 0, "skipped_bw": 0, "pruned": 0, "errors": 0, "planned": 0}
     bw_cache_path = ref_dir / ".skipped_bw.txt"
     err_log_path = ref_dir / ".errors.log"
     seen_bw: set[str] = set()
@@ -210,6 +210,7 @@ def build_dataset(
 
             hero_dir = ref_dir / hero
             seen_urls: set[str] = set()
+            expected_fnames: set[str] = set()
             tasks: list[Tuple[str, str, str, Path, str]] = []
             for sc, kind, sitecode, raw_url in rows:
                 url = resolve_inducks_scan_url(sitecode, raw_url)
@@ -220,15 +221,23 @@ def build_dataset(
                 if not safe_sc:
                     safe_sc = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
                 key_id = f"{hero}/{kind}_{safe_sc}"
+                fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
+                expected_fnames.add(fname)
                 if color_only and key_id in seen_bw:
                     stats["skipped_bw"] += 1
                     continue
-                fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
                 dest = hero_dir / fname
                 if dest.exists():
                     stats["cached"] += 1
                     continue
                 tasks.append((sc, kind, url, dest, key_id))
+
+            # Purge des scans qui ne sont plus mono-personnage pour ce héros (xapp corrigé sur Inducks)
+            if per_hero <= 0 and hero_dir.exists():
+                for existing_f in hero_dir.glob("*.jpg"):
+                    if existing_f.name not in expected_fnames:
+                        existing_f.unlink(missing_ok=True)
+                        stats["pruned"] += 1
 
             total_t = len(tasks)
             if not tasks:
@@ -301,20 +310,31 @@ def update_embeddings_incremental(ref_dir: Path, out_npz: Path) -> None:
         old_embs = data["embeddings"]
         raw_meta = data["metadata"].tolist()
         old_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else list(raw_meta)
+        base_dir = Path(os.path.dirname(eb.__file__))
+        keep_idx = [i for i, m in enumerate(old_meta) if m.get("filepath") and (base_dir / m["filepath"]).exists()]
+        pruned_count = len(old_meta) - len(keep_idx)
+        if pruned_count:
+            old_embs = old_embs[keep_idx]
+            old_meta = [old_meta[i] for i in keep_idx]
+            print(f"Purge incrémentale : {pruned_count} vecteur(s) obsolète(s) retiré(s) (xapp corrigé).")
+
         known_paths = {m.get("filepath", "") for m in old_meta}
         new_items = [
             it for it in all_items
             if os.path.relpath(it["filepath"], os.path.dirname(eb.__file__)) not in known_paths
         ]
-        if not new_items:
-            print("Index déjà à jour (0 nouvelle image à encoder).")
+        if not new_items and not pruned_count:
+            print("Index déjà à jour (0 nouvelle image, 0 purge).")
             return
-        print(f"Mise à jour incrémentale : {len(new_items)} nouvelles images à encoder (sur {len(all_items)}).")
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        model = eb.load_dinov2_model(device=device)
-        new_embs, new_meta = eb.extract_embeddings(new_items, model, device=device)
-        merged_embs = np.vstack([old_embs, new_embs]) if len(new_embs) else old_embs
-        merged_meta = old_meta + new_meta
+        if new_items:
+            print(f"Mise à jour incrémentale : {len(new_items)} nouvelles images à encoder (sur {len(all_items)}).")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = eb.load_dinov2_model(device=device)
+            new_embs, new_meta = eb.extract_embeddings(new_items, model, device=device)
+            merged_embs = np.vstack([old_embs, new_embs]) if (len(old_embs) and len(new_embs)) else (new_embs if len(new_embs) else old_embs)
+            merged_meta = old_meta + new_meta
+        else:
+            merged_embs, merged_meta = old_embs, old_meta
         embs, meta, protos, proto_heroes = eb.sanitize_and_build_prototypes(merged_embs, merged_meta)
         shutil.copy2(out_npz, out_npz.with_suffix(".npz.bak"))
         np.savez_compressed(
@@ -392,7 +412,7 @@ def main() -> None:
             ]
             import embeddings_builder
             embeddings_builder.main()
-        elif stats["downloaded"] > 0 or not args.out.exists():
+        elif stats["downloaded"] > 0 or stats.get("pruned", 0) > 0 or not args.out.exists():
             update_embeddings_incremental(args.ref_dir, args.out)
         else:
             print("Aucun nouveau scan téléchargé : index déjà à jour.")

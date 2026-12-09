@@ -273,33 +273,44 @@ def build_artist_index(ref_dir: Path, out_npz: Path, item_meta_map: Dict[str, di
     old_embs = None
     old_meta: list = []
     known_paths: set[str] = set()
+    pruned_count = 0
     if out_npz.exists() and not force_rebuild:
         data = np.load(str(out_npz), allow_pickle=True)
         old_embs = data["embeddings"]
         raw_meta = data["metadata"].tolist()
         old_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else list(raw_meta)
+        base_dir = Path(os.path.dirname(eb.__file__))
+        keep_idx = [i for i, m in enumerate(old_meta) if m.get("filepath") and (base_dir / m["filepath"]).exists()]
+        pruned_count = len(old_meta) - len(keep_idx)
+        if pruned_count:
+            old_embs = old_embs[keep_idx]
+            old_meta = [old_meta[i] for i in keep_idx]
+            print(f"Purge dessinateurs : {pruned_count} vecteur(s) obsolète(s) retiré(s).")
         known_paths = {m.get("filepath", "") for m in old_meta}
 
     new_items = [
         it for it in all_items
         if os.path.relpath(it["filepath"], os.path.dirname(eb.__file__)) not in known_paths
     ]
-    if not new_items and old_embs is not None:
-        print("Index dessinateurs déjà à jour (0 nouvelle image à encoder).")
+    if not new_items and not pruned_count and old_embs is not None:
+        print("Index dessinateurs déjà à jour (0 nouvelle image, 0 purge).")
         return
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = eb.load_dinov2_model(device=device)
-    new_embs, new_meta = eb.extract_embeddings(new_items, model, device=device)
-    for m, it in zip(new_meta, new_items):
-        extra = item_meta_map.get(str(Path(it["filepath"]).resolve()), {})
-        m["artist"] = extra.get("artist", m["hero"])
-        m["origin"] = extra.get("origin", "")
-        m["storycode"] = extra.get("storycode", "")
-        m["kind"] = extra.get("kind", "")
-
-    embs = np.vstack([old_embs, new_embs]) if (old_embs is not None and len(new_embs)) else new_embs
-    meta = old_meta + new_meta
+    if new_items:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = eb.load_dinov2_model(device=device)
+        new_embs, new_meta = eb.extract_embeddings(new_items, model, device=device)
+        for m, it in zip(new_meta, new_items):
+            extra = item_meta_map.get(str(Path(it["filepath"]).resolve()), {})
+            m["artist"] = extra.get("artist", m["hero"])
+            m["origin"] = extra.get("origin", "")
+            m["storycode"] = extra.get("storycode", "")
+            m["kind"] = extra.get("kind", "")
+        embs = np.vstack([old_embs, new_embs]) if (old_embs is not None and len(old_embs) and len(new_embs)) else (new_embs if len(new_embs) else old_embs)
+        meta = old_meta + new_meta
+    else:
+        embs = old_embs
+        meta = old_meta
 
     def _centroids(key: str) -> Tuple[np.ndarray, List[str]]:
         groups: Dict[str, List[int]] = {}
