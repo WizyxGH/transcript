@@ -15,7 +15,9 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -136,10 +138,11 @@ def build_artist_dataset(
     artists: Iterable[str],
     per_artist: int = 150,
     color_only: bool = True,
-    delay: float = 0.05,
+    delay: float = 0.0,
+    workers: int = 8,
     dry_run: bool = False,
 ) -> Tuple[dict, Dict[str, dict]]:
-    """Collecte les scans mono-dessinateur et enregistre leurs métadonnées d'origine."""
+    """Collecte les scans mono-dessinateur en parallèle et enregistre leurs métadonnées d'origine."""
     conn = sqlite3.connect(str(db_path))
     stats = {"downloaded": 0, "reused": 0, "cached": 0, "skipped_bw": 0, "errors": 0, "planned": 0}
     bw_cache_path = ref_dir / ".skipped_bw.txt"
@@ -150,6 +153,7 @@ def build_artist_dataset(
     artist_list = list(artists)
     existing_local = {} if dry_run else index_existing_hero_scans(HERO_REF_DIR)
     item_meta_map: Dict[str, dict] = {}
+    lock = threading.Lock()
 
     try:
         for a_idx, artist in enumerate(artist_list, 1):
@@ -163,9 +167,9 @@ def build_artist_dataset(
 
             safe_artist = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in artist)
             artist_dir = ref_dir / safe_artist
-            total_a = len(rows)
             seen_urls: set[str] = set()
-            for idx, (sc, kind, sitecode, raw_url) in enumerate(rows, 1):
+            tasks: list[Tuple[str, str, str, Path, str]] = []
+            for sc, kind, sitecode, raw_url in rows:
                 url = resolve_inducks_scan_url(sitecode, raw_url)
                 if not url or url in seen_urls:
                     continue
@@ -194,27 +198,51 @@ def build_artist_dataset(
                         shutil.copy2(existing_local[fname], dest)
                     stats["reused"] += 1
                 else:
-                    try:
-                        status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=0.0)
-                        stats[status] = stats.get(status, 0) + 1
-                        if status == "skipped_bw":
-                            seen_bw.add(key_id)
-                            new_bw.append(key_id)
-                        if status == "downloaded" and delay > 0:
-                            time.sleep(delay)
-                    except Exception as exc:
-                        stats["errors"] += 1
-                        err_lines.append(f"{artist}\t{sc}\t{url}\t{type(exc).__name__}: {exc}")
-                        if stats["errors"] <= 5:
-                            print(f"\n  [!] Erreur {artist} {sc}: {type(exc).__name__}: {exc}", flush=True)
+                    tasks.append((sc, kind, url, dest, key_id))
 
-                if idx == 1 or idx % 10 == 0 or idx == total_a:
-                    print(
-                        f"\r  [{a_idx}/{len(artist_list)} {artist}] {idx}/{total_a} "
-                        f"| dl={stats['downloaded']} reused={stats['reused']} cache={stats['cached']} bw={stats['skipped_bw']} err={stats['errors']}   ",
-                        end="",
-                        flush=True,
-                    )
+            total_t = len(tasks)
+            if not tasks:
+                print(
+                    f"  [{a_idx}/{len(artist_list)} {artist}] 0 à télécharger "
+                    f"(reused={stats['reused']} cache={stats['cached']} bw={stats['skipped_bw']})",
+                    flush=True,
+                )
+                continue
+
+            def _job(item: Tuple[str, str, str, Path, str]) -> Tuple[str, str, str, str, str]:
+                sc_i, kind_i, url_i, dest_i, key_i = item
+                try:
+                    st = download_and_prepare(url_i, dest_i, kind=kind_i, color_only=color_only, cover_top_crop=0.0)
+                    if st == "downloaded" and delay > 0:
+                        time.sleep(delay)
+                    return st, sc_i, url_i, key_i, ""
+                except Exception as exc:
+                    return "error", sc_i, url_i, key_i, f"{type(exc).__name__}: {exc}"
+
+            done_t = 0
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                futs = [pool.submit(_job, t) for t in tasks]
+                for fut in as_completed(futs):
+                    done_t += 1
+                    st, sc_i, url_i, key_i, err_msg = fut.result()
+                    with lock:
+                        if st == "error":
+                            stats["errors"] += 1
+                            err_lines.append(f"{artist}\t{sc_i}\t{url_i}\t{err_msg}")
+                            if stats["errors"] <= 5:
+                                print(f"\n  [!] Erreur {artist} {sc_i}: {err_msg}", flush=True)
+                        else:
+                            stats[st] = stats.get(st, 0) + 1
+                            if st == "skipped_bw":
+                                seen_bw.add(key_i)
+                                new_bw.append(key_i)
+                        if done_t == 1 or done_t % 20 == 0 or done_t == total_t:
+                            print(
+                                f"\r  [{a_idx}/{len(artist_list)} {artist}] {done_t}/{total_t} "
+                                f"| dl={stats['downloaded']} reused={stats['reused']} cache={stats['cached']} bw={stats['skipped_bw']} err={stats['errors']}   ",
+                                end="",
+                                flush=True,
+                            )
             print(flush=True)
     finally:
         conn.close()
@@ -315,7 +343,8 @@ def main() -> None:
     parser.add_argument("--min-scans", type=int, default=20, help="Nombre min de scans par dessinateur (défaut: 20)")
     parser.add_argument("--per-artist", type=int, default=150, help="Max d'images par dessinateur (0 = sans limite, défaut: 150)")
     parser.add_argument("--include-bw", action="store_true", help="Inclure aussi les scans noir et blanc")
-    parser.add_argument("--delay", type=float, default=0.05, help="Pause entre téléchargements (sec)")
+    parser.add_argument("--delay", type=float, default=0.0, help="Pause entre téléchargements par worker (sec, défaut: 0.0)")
+    parser.add_argument("--workers", type=int, default=8, help="Nombre de téléchargements parallèles (défaut: 8)")
     parser.add_argument("--dry-run", action="store_true", help="Afficher uniquement les comptages")
     parser.add_argument("--build-index", action="store_true", help="Mettre à jour artist_embeddings.npz (incrémental)")
     parser.add_argument("--force-rebuild", action="store_true", help="Recalculer artist_embeddings.npz depuis zéro")
@@ -339,6 +368,7 @@ def main() -> None:
         per_artist=args.per_artist,
         color_only=not args.include_bw,
         delay=args.delay,
+        workers=args.workers,
         dry_run=args.dry_run,
     )
     print(f"Résumé collecte : {stats}")

@@ -15,8 +15,10 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
@@ -176,10 +178,11 @@ def build_dataset(
     per_hero: int = 0,
     color_only: bool = True,
     cover_top_crop: float = 0.0,
-    delay: float = 0.05,
+    delay: float = 0.0,
+    workers: int = 8,
     dry_run: bool = False,
 ) -> dict:
-    """Collecte les scans mono-personnage (c + i <= 1 page) depuis Inducks de manière incrémentale."""
+    """Collecte les scans mono-personnage (c + i <= 1 page) depuis Inducks en parallèle et incrémentalement."""
     conn = sqlite3.connect(str(db_path))
     stats = {"downloaded": 0, "cached": 0, "skipped_bw": 0, "errors": 0, "planned": 0}
     bw_cache_path = ref_dir / ".skipped_bw.txt"
@@ -190,6 +193,7 @@ def build_dataset(
     new_bw: list[str] = []
     err_lines: list[str] = []
     heroes_list = list(heroes)
+    lock = threading.Lock()
 
     try:
         for h_idx, hero in enumerate(heroes_list, 1):
@@ -202,9 +206,9 @@ def build_dataset(
                 continue
 
             hero_dir = ref_dir / hero
-            total_h = len(rows)
             seen_urls: set[str] = set()
-            for idx, (sc, kind, sitecode, raw_url) in enumerate(rows, 1):
+            tasks: list[Tuple[str, str, str, Path, str]] = []
+            for sc, kind, sitecode, raw_url in rows:
                 url = resolve_inducks_scan_url(sitecode, raw_url)
                 if not url or url in seen_urls:
                     continue
@@ -215,30 +219,53 @@ def build_dataset(
                 key_id = f"{hero}/{kind}_{safe_sc}"
                 if color_only and key_id in seen_bw:
                     stats["skipped_bw"] += 1
-                else:
-                    fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
-                    dest = hero_dir / fname
-                    try:
-                        status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=cover_top_crop)
-                        stats[status] = stats.get(status, 0) + 1
-                        if status == "skipped_bw":
-                            seen_bw.add(key_id)
-                            new_bw.append(key_id)
-                        if status == "downloaded" and delay > 0:
-                            time.sleep(delay)
-                    except Exception as exc:
-                        stats["errors"] += 1
-                        err_lines.append(f"{hero}\t{sc}\t{url}\t{type(exc).__name__}: {exc}")
-                        if stats["errors"] <= 5:
-                            print(f"\n  [!] Erreur {hero} {sc}: {type(exc).__name__}: {exc}", flush=True)
+                    continue
+                fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
+                dest = hero_dir / fname
+                if dest.exists():
+                    stats["cached"] += 1
+                    continue
+                tasks.append((sc, kind, url, dest, key_id))
 
-                if idx == 1 or idx % 10 == 0 or idx == total_h:
-                    print(
-                        f"\r  [{h_idx}/{len(heroes_list)} {hero}] {idx}/{total_h} "
-                        f"| dl={stats['downloaded']} cache={stats['cached']} bw={stats['skipped_bw']} err={stats['errors']}   ",
-                        end="",
-                        flush=True,
-                    )
+            total_t = len(tasks)
+            if not tasks:
+                print(f"  [{h_idx}/{len(heroes_list)} {hero}] 0 à télécharger (cache={stats['cached']} bw={stats['skipped_bw']})", flush=True)
+                continue
+
+            def _job(item: Tuple[str, str, str, Path, str]) -> Tuple[str, str, str, str, str]:
+                sc_i, kind_i, url_i, dest_i, key_i = item
+                try:
+                    st = download_and_prepare(url_i, dest_i, kind=kind_i, color_only=color_only, cover_top_crop=cover_top_crop)
+                    if st == "downloaded" and delay > 0:
+                        time.sleep(delay)
+                    return st, sc_i, url_i, key_i, ""
+                except Exception as exc:
+                    return "error", sc_i, url_i, key_i, f"{type(exc).__name__}: {exc}"
+
+            done_t = 0
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                futs = [pool.submit(_job, t) for t in tasks]
+                for fut in as_completed(futs):
+                    done_t += 1
+                    st, sc_i, url_i, key_i, err_msg = fut.result()
+                    with lock:
+                        if st == "error":
+                            stats["errors"] += 1
+                            err_lines.append(f"{hero}\t{sc_i}\t{url_i}\t{err_msg}")
+                            if stats["errors"] <= 5:
+                                print(f"\n  [!] Erreur {hero} {sc_i}: {err_msg}", flush=True)
+                        else:
+                            stats[st] = stats.get(st, 0) + 1
+                            if st == "skipped_bw":
+                                seen_bw.add(key_i)
+                                new_bw.append(key_i)
+                        if done_t == 1 or done_t % 20 == 0 or done_t == total_t:
+                            print(
+                                f"\r  [{h_idx}/{len(heroes_list)} {hero}] {done_t}/{total_t} "
+                                f"| dl={stats['downloaded']} cache={stats['cached']} bw={stats['skipped_bw']} err={stats['errors']}   ",
+                                end="",
+                                flush=True,
+                            )
             print(flush=True)
     finally:
         conn.close()
@@ -314,7 +341,8 @@ def main() -> None:
     parser.add_argument("--per-hero", type=int, default=0, help="Nombre max d'images par personnage (0 = sans limite, défaut: 0)")
     parser.add_argument("--include-bw", action="store_true", help="Inclure aussi les scans noir et blanc")
     parser.add_argument("--cover-top-crop", type=float, default=0.0, help="Fraction du haut à couper sur les couvertures (défaut: 0.0 pour ne pas couper la tête/chapeau)")
-    parser.add_argument("--delay", type=float, default=0.05, help="Pause entre téléchargements (sec)")
+    parser.add_argument("--delay", type=float, default=0.0, help="Pause entre téléchargements par worker (sec, défaut: 0.0)")
+    parser.add_argument("--workers", type=int, default=8, help="Nombre de téléchargements parallèles (défaut: 8)")
     parser.add_argument("--dry-run", action="store_true", help="Afficher uniquement les comptages sans télécharger")
     parser.add_argument("--build-index", action="store_true", help="Mettre à jour character_embeddings.npz (incrémental si déjà présent)")
     parser.add_argument("--force-rebuild", action="store_true", help="Recalculer tout character_embeddings.npz depuis zéro")
@@ -343,6 +371,7 @@ def main() -> None:
         color_only=not args.include_bw,
         cover_top_crop=args.cover_top_crop,
         delay=args.delay,
+        workers=args.workers,
         dry_run=args.dry_run,
     )
     print(f"Résumé collecte : {stats}")
