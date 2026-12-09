@@ -178,7 +178,7 @@ def build_artist_dataset(
                 safe_sc = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (sc or "")).strip("_")
                 if not safe_sc:
                     safe_sc = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
-                fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
+                fname = f"{safe_sc}.jpg"
                 dest = artist_dir / fname
                 item_meta_map[str(dest.resolve())] = {
                     "artist": artist,

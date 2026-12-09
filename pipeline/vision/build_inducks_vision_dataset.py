@@ -221,7 +221,7 @@ def build_dataset(
                 if not safe_sc:
                     safe_sc = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
                 key_id = f"{hero}/{kind}_{safe_sc}"
-                fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
+                fname = f"{safe_sc}.jpg"
                 expected_fnames.add(fname)
                 if color_only and key_id in seen_bw:
                     stats["skipped_bw"] += 1
