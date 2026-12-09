@@ -121,9 +121,10 @@ def download_and_prepare(
     dest_path: Path,
     kind: str,
     color_only: bool = True,
+    cover_top_crop: float = 0.0,
     timeout: float = 12.0,
 ) -> str:
-    """Télécharge un scan, recadre le bandeau titre sur les couvertures et l'enregistre en JPEG."""
+    """Télécharge un scan et l'enregistre en JPEG (recadrage haut optionnel via --cover-top-crop)."""
     if dest_path.exists():
         return "cached"
     req = urllib.request.Request(url, headers={"User-Agent": "DisneyComicsHub-VisionDataset/1.0"})
@@ -135,9 +136,8 @@ def download_and_prepare(
     w, h = img.size
     if w < 100 or h < 100:
         return "skipped_small"
-    # Sur couverture ('c'), retirer les 18 % du haut (logo du magazine / bandeau titre)
-    if kind == "c":
-        img = img.crop((0, int(h * 0.18), w, h))
+    if kind == "c" and cover_top_crop > 0.0:
+        img = img.crop((0, int(h * cover_top_crop), w, h))
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(dest_path, format="JPEG", quality=92)
     return "downloaded"
@@ -149,6 +149,7 @@ def build_dataset(
     heroes: Iterable[str],
     per_hero: int = 200,
     color_only: bool = True,
+    cover_top_crop: float = 0.0,
     delay: float = 0.05,
     dry_run: bool = False,
 ) -> dict:
@@ -173,7 +174,7 @@ def build_dataset(
                 safe_sc = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in sc)
                 dest = hero_dir / f"{kind}_{safe_sc}_{idx:03d}.jpg"
                 try:
-                    status = download_and_prepare(url, dest, kind=kind, color_only=color_only)
+                    status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=cover_top_crop)
                     stats[status] = stats.get(status, 0) + 1
                     if status == "downloaded" and delay > 0:
                         time.sleep(delay)
@@ -195,6 +196,7 @@ def main() -> None:
     parser.add_argument("--heroes", nargs="+", default=DEFAULT_HEROES, help="Codes personnages Inducks à collecter")
     parser.add_argument("--per-hero", type=int, default=200, help="Nombre max d'images par personnage")
     parser.add_argument("--include-bw", action="store_true", help="Inclure aussi les scans noir et blanc")
+    parser.add_argument("--cover-top-crop", type=float, default=0.0, help="Fraction du haut à couper sur les couvertures (défaut: 0.0 pour ne pas couper la tête/chapeau)")
     parser.add_argument("--delay", type=float, default=0.05, help="Pause entre téléchargements (sec)")
     parser.add_argument("--dry-run", action="store_true", help="Afficher uniquement les comptages sans télécharger")
     parser.add_argument("--build-index", action="store_true", help="Reconstruire character_embeddings.npz après collecte")
@@ -212,6 +214,7 @@ def main() -> None:
         heroes=args.heroes,
         per_hero=args.per_hero,
         color_only=not args.include_bw,
+        cover_top_crop=args.cover_top_crop,
         delay=args.delay,
         dry_run=args.dry_run,
     )
