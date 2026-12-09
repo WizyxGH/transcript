@@ -216,7 +216,8 @@ def build_dataset(
                 if color_only and key_id in seen_bw:
                     stats["skipped_bw"] += 1
                 else:
-                    dest = hero_dir / f"{kind}_{safe_sc}.jpg"
+                    fname = f"{safe_sc}.jpg" if kind == "i" else f"{kind}_{safe_sc}.jpg"
+                    dest = hero_dir / fname
                     try:
                         status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=cover_top_crop)
                         stats[status] = stats.get(status, 0) + 1
