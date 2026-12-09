@@ -83,6 +83,7 @@ def discover_all_mono_heroes(conn: sqlite3.Connection, min_scans: int = 3) -> Li
           AND sv.appsummary LIKE ',%,'
           AND sv.appsummary NOT LIKE ',%,%,'
           AND LENGTH(TRIM(sv.appsummary, ',')) >= 1
+          AND TRIM(sv.appsummary, ',') NOT IN ('--', '-', '?')
           AND eu.url IS NOT NULL AND eu.url != ''
         GROUP BY hero
         HAVING cnt >= ?
@@ -197,6 +198,8 @@ def build_dataset(
 
     try:
         for h_idx, hero in enumerate(heroes_list, 1):
+            if not hero or hero in ("--", "-", "?"):
+                continue
             rows = query_mono_character_scans(conn, hero, per_hero=per_hero)
             stats["planned"] += len(rows)
             if dry_run:

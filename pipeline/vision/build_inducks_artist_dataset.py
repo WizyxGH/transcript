@@ -64,6 +64,7 @@ def discover_mono_artists(conn: sqlite3.Connection, min_scans: int = 20) -> List
           AND sv.artsummary LIKE ',%,'
           AND sv.artsummary NOT LIKE ',%,%,'
           AND LENGTH(TRIM(sv.artsummary, ',')) >= 1
+          AND TRIM(sv.artsummary, ',') NOT IN ('--', '-', '?')
           AND sv.artsummary NOT LIKE '%?%'
           AND LOWER(sv.artsummary) NOT LIKE '%studio%'
           AND eu.url IS NOT NULL AND eu.url != ''

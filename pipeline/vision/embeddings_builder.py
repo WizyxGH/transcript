@@ -80,6 +80,8 @@ def scan_reference_images(ref_dir: str) -> List[Dict[str, str]]:
         if not os.path.isdir(folder_path):
             continue
         hero = fix_mojibake(hero_folder)
+        if hero in ("--", "-", "?"):
+            continue
         for file in os.listdir(folder_path):
             if file.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
                 items.append({
