@@ -82,14 +82,16 @@ def query_all_mono_artist_scans(
     artists: Iterable[str],
     per_artist: int = 150,
     illu_ratio: float = 0.5,
-) -> Dict[str, List[Tuple[str, str, str, str]]]:
-    """Charge en une seule requête SQLite tous les scans mono-dessinateur groupés par artiste."""
+) -> Dict[str, List[Tuple[str, str, str, str, str]]]:
+    """Charge en une seule requête SQLite tous les scans mono-dessinateur groupés par artiste (priorité aux auto-encrés)."""
     wanted = {a for a in artists if a and a not in ("--", "-", "?")}
-    by_art_i: Dict[str, List[Tuple[str, str, str, str]]] = {}
-    by_art_c: Dict[str, List[Tuple[str, str, str, str]]] = {}
+    by_art_i: Dict[str, List[Tuple[str, str, str, str, str]]] = {}
+    by_art_c: Dict[str, List[Tuple[str, str, str, str, str]]] = {}
     seen_sc: Dict[str, set[Tuple[str, str]]] = {}
     sql = """
-        SELECT TRIM(sv.artsummary, ',') AS artist, sv.storycode, sv.kind, eu.sitecode, eu.url
+        SELECT TRIM(sv.artsummary, ',') AS artist,
+               TRIM(COALESCE(sv.inksummary, ''), ',') AS ink,
+               sv.storycode, sv.kind, eu.sitecode, eu.url
         FROM storyversions sv
         JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
         JOIN inducks_entryurl eu ON eu.entrycode = e.entrycode
@@ -98,9 +100,12 @@ def query_all_mono_artist_scans(
           AND sv.artsummary LIKE ',%,'
           AND sv.artsummary NOT LIKE ',%,%,'
           AND eu.url IS NOT NULL AND eu.url != ''
-        ORDER BY CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END, eu.url DESC
+        ORDER BY
+          CASE WHEN sv.inksummary = sv.artsummary OR sv.inksummary IS NULL OR sv.inksummary = '' THEN 0 ELSE 1 END,
+          CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END,
+          eu.url DESC
     """
-    for artist, sc, kind, sitecode, url in conn.execute(sql):
+    for artist, ink, sc, kind, sitecode, url in conn.execute(sql):
         if artist not in wanted:
             continue
         s = seen_sc.setdefault(artist, set())
@@ -108,9 +113,9 @@ def query_all_mono_artist_scans(
             continue
         s.add((kind, sc))
         target = by_art_i if kind == "i" else by_art_c
-        target.setdefault(artist, []).append((sc, kind, sitecode, url))
+        target.setdefault(artist, []).append((sc, kind, sitecode, url, ink or ""))
 
-    out: Dict[str, List[Tuple[str, str, str, str]]] = {}
+    out: Dict[str, List[Tuple[str, str, str, str, str]]] = {}
     for artist in wanted:
         i_list = by_art_i.get(artist, [])
         c_list = by_art_c.get(artist, [])
@@ -175,7 +180,7 @@ def build_artist_dataset(
             artist_dir = ref_dir / safe_artist
             seen_urls: set[str] = set()
             tasks: list[Tuple[str, str, str, Path, str]] = []
-            for sc, kind, sitecode, raw_url in rows:
+            for sc, kind, sitecode, raw_url, ink in rows:
                 url = resolve_inducks_scan_url(sitecode, raw_url)
                 if not url or url in seen_urls:
                     continue
@@ -187,6 +192,7 @@ def build_artist_dataset(
                 dest = artist_dir / fname
                 item_meta_map[str(dest.resolve())] = {
                     "artist": artist,
+                    "ink": ink,
                     "origin": extract_origin_prefix(sc),
                     "storycode": sc,
                     "kind": kind,
@@ -308,6 +314,7 @@ def build_artist_index(ref_dir: Path, out_npz: Path, item_meta_map: Dict[str, di
         for m, it in zip(new_meta, new_items):
             extra = item_meta_map.get(str(Path(it["filepath"]).resolve()), {})
             m["artist"] = extra.get("artist", m["hero"])
+            m["ink"] = extra.get("ink", "")
             m["origin"] = extra.get("origin", "")
             m["storycode"] = extra.get("storycode", "")
             m["kind"] = extra.get("kind", "")
