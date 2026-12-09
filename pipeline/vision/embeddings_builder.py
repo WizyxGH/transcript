@@ -139,9 +139,9 @@ def extract_embeddings(items: List[Dict[str, str]], model, device: str = "cpu", 
 
 def sanitize_and_build_prototypes(embeddings: np.ndarray, metadata: List[Dict[str, str]], anchor_codes: List[str] = None):
     """
-    Filtre automatiquement les images de référence contaminées (ex: un personnage secondaire
-    dont l'image Inducks montre en fait Donald ou Mickey en arrière-plan) et calcule le
-    vecteur prototype (centroïde L2) de chaque personnage.
+    Filtre automatiquement les images de référence contaminées (y compris parmi les personnages
+    majeurs) ou trop éloignées du centroïde (décor/texte dominant), puis calcule les prototypes L2
+    en deux passes.
     """
     if anchor_codes is None:
         anchor_codes = ['DD', 'MM', 'US', 'GO', 'PL', 'DA', 'FE', 'HDL', 'GY', 'GL', 'PK', 'BB', 'MI']
@@ -150,7 +150,7 @@ def sanitize_and_build_prototypes(embeddings: np.ndarray, metadata: List[Dict[st
     for i, m in enumerate(metadata):
         by_hero.setdefault(m["hero"], []).append(i)
 
-    # 1. Calcul des vecteurs des ancres majeures
+    # 1. Calcul des vecteurs des ancres majeures (passe 1)
     anchors = {}
     for code in anchor_codes:
         if code in by_hero:
@@ -159,7 +159,7 @@ def sanitize_and_build_prototypes(embeddings: np.ndarray, metadata: List[Dict[st
             if norm > 1e-6:
                 anchors[code] = vec / norm
 
-    # 2. Filtrage des contaminations et des outliers
+    # 2. Filtrage des contaminations croisées et des outliers de bruit
     keep_indices = []
     removed_contamination = 0
     removed_outliers = 0
@@ -171,19 +171,27 @@ def sanitize_and_build_prototypes(embeddings: np.ndarray, metadata: List[Dict[st
         if norm > 1e-6:
             h_centroid /= norm
 
-        clean_h_idxs = []
-        for idx in idxs:
-            vec = embeddings[idx]
-            sim_to_self = float(np.dot(vec, h_centroid))
+        sims_self = [float(np.dot(embeddings[idx], h_centroid)) for idx in idxs]
+        mean_sim = float(np.mean(sims_self)) if sims_self else 0.0
+        std_sim = float(np.std(sims_self)) if len(sims_self) > 1 else 0.0
+        min_self_thresh = max(0.35, mean_sim - 2.2 * std_sim) if len(idxs) >= 5 else 0.0
 
-            # Test de contamination flagrante par une ancre majeure (Donald, Mickey, etc.)
+        clean_h_idxs = []
+        for idx, sim_to_self in zip(idxs, sims_self):
+            vec = embeddings[idx]
+
+            # Test de contamination par un autre personnage ancre (a_code != h)
             is_contaminated = False
-            if h not in anchors and len(idxs) >= 2:
+            if len(idxs) >= 2:
                 for a_code, a_vec in anchors.items():
+                    if a_code == h:
+                        continue
                     sim_to_a = float(np.dot(vec, a_vec))
-                    # Rejette uniquement si l'image est indiscutablement le héros ancre (> 0.88)
-                    # et très nettement plus proche de l'ancre que de son propre personnage
-                    if sim_to_a > 0.88 and sim_to_a > sim_to_self + 0.15:
+                    if len(idxs) >= 5:
+                        if sim_to_a > 0.72 and sim_to_a > sim_to_self + 0.08:
+                            is_contaminated = True
+                            break
+                    elif sim_to_a > 0.85 and sim_to_a > sim_to_self + 0.12:
                         is_contaminated = True
                         break
 
@@ -191,12 +199,16 @@ def sanitize_and_build_prototypes(embeddings: np.ndarray, metadata: List[Dict[st
                 removed_contamination += 1
                 continue
 
-            # Note : Aucun rejet d'outlier stylistique (afin de préserver 100% des styles,
-            # costumes et époques historiques légitimes).
+            # Rejet uniquement des outliers extrêmes (scan texte/décor sans rapport avec le héros)
+            if min_self_thresh > 0.0 and sim_to_self < min_self_thresh:
+                removed_outliers += 1
+                continue
+
             clean_h_idxs.append(idx)
 
         if not clean_h_idxs:
-            clean_h_idxs = [idxs[0]]
+            best_pos = int(np.argmax(sims_self))
+            clean_h_idxs = [idxs[best_pos]]
 
         keep_indices.extend(clean_h_idxs)
 
@@ -204,7 +216,10 @@ def sanitize_and_build_prototypes(embeddings: np.ndarray, metadata: List[Dict[st
     clean_embs = embeddings[keep_indices]
     clean_meta = [metadata[i] for i in keep_indices]
 
-    print(f"Assainissement : {len(clean_embs)}/{len(embeddings)} images retenues (-{removed_contamination} contaminées écartées, styles et époques 100% préservés)")
+    print(
+        f"Assainissement : {len(clean_embs)}/{len(embeddings)} images retenues "
+        f"(-{removed_contamination} contaminées, -{removed_outliers} outliers bruités)"
+    )
 
     # 3. Calcul des prototypes (centroïdes L2) par personnage
     proto_by_hero = {}
@@ -232,8 +247,28 @@ def main():
     parser.add_argument("--out", default=DEFAULT_OUTPUT_INDEX, help="Fichier .npz de sortie pour l'index")
     parser.add_argument("--batch-size", type=int, default=16, help="Taille des batchs d'inférence")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Device (cpu ou cuda)")
+    parser.add_argument("--sanitize-only", action="store_true", help="Ré-assainir un .npz existant sans recalculer DINOv2")
 
     args = parser.parse_args()
+
+    if args.sanitize_only:
+        if not os.path.exists(args.out):
+            print(f"Index introuvable : {args.out}")
+            return
+        data = np.load(str(args.out), allow_pickle=True)
+        raw_embeddings = data["embeddings"]
+        raw_meta = data["metadata"].tolist()
+        raw_metadata = json.loads(raw_meta) if isinstance(raw_meta, str) else list(raw_meta)
+        embeddings, metadata, prototypes, proto_heroes = sanitize_and_build_prototypes(raw_embeddings, raw_metadata)
+        np.savez_compressed(
+            args.out,
+            embeddings=embeddings,
+            metadata=json.dumps(metadata, ensure_ascii=False),
+            prototypes=prototypes,
+            prototype_heroes=json.dumps(proto_heroes, ensure_ascii=False),
+        )
+        print(f"Index ré-assaini sauvegardé : {embeddings.shape} -> {args.out}")
+        return
 
     print(f"Recherche des images de référence dans {args.ref_dir}...")
     items = scan_reference_images(args.ref_dir)
