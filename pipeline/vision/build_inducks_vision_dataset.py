@@ -9,6 +9,7 @@ Permet ensuite de reconstruire pipeline/models/character_embeddings.npz via embe
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import os
 import shutil
@@ -203,11 +204,15 @@ def build_dataset(
 
             hero_dir = ref_dir / hero
             total_h = len(rows)
+            seen_urls: set[str] = set()
             for idx, (sc, kind, sitecode, raw_url) in enumerate(rows, 1):
                 url = resolve_inducks_scan_url(sitecode, raw_url)
-                if not url:
+                if not url or url in seen_urls:
                     continue
-                safe_sc = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in sc)
+                seen_urls.add(url)
+                safe_sc = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (sc or "")).strip("_")
+                if not safe_sc:
+                    safe_sc = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
                 key_id = f"{hero}/{kind}_{safe_sc}"
                 if color_only and key_id in seen_bw:
                     stats["skipped_bw"] += 1
