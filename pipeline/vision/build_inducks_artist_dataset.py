@@ -77,50 +77,53 @@ def discover_mono_artists(conn: sqlite3.Connection, min_scans: int = 20) -> List
     return [r[0] for r in rows if r[0]]
 
 
-def query_mono_artist_scans(
+def query_all_mono_artist_scans(
     conn: sqlite3.Connection,
-    artist: str,
+    artists: Iterable[str],
     per_artist: int = 150,
     illu_ratio: float = 0.5,
-) -> List[Tuple[str, str, str, str]]:
-    """Retourne (storycode, kind, sitecode, url) uniques pour un dessinateur."""
-    app_exact = f",{artist},"
+) -> Dict[str, List[Tuple[str, str, str, str]]]:
+    """Charge en une seule requête SQLite tous les scans mono-dessinateur groupés par artiste."""
+    wanted = {a for a in artists if a and a not in ("--", "-", "?")}
+    by_art_i: Dict[str, List[Tuple[str, str, str, str]]] = {}
+    by_art_c: Dict[str, List[Tuple[str, str, str, str]]] = {}
+    seen_sc: Dict[str, set[Tuple[str, str]]] = {}
+    sql = """
+        SELECT TRIM(sv.artsummary, ',') AS artist, sv.storycode, sv.kind, eu.sitecode, eu.url
+        FROM storyversions sv
+        JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
+        JOIN inducks_entryurl eu ON eu.entrycode = e.entrycode
+        WHERE sv.entirepages <= 1
+          AND sv.kind IN ('c', 'i')
+          AND sv.artsummary LIKE ',%,'
+          AND sv.artsummary NOT LIKE ',%,%,'
+          AND eu.url IS NOT NULL AND eu.url != ''
+        ORDER BY CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END, eu.url DESC
+    """
+    for artist, sc, kind, sitecode, url in conn.execute(sql):
+        if artist not in wanted:
+            continue
+        s = seen_sc.setdefault(artist, set())
+        if (kind, sc) in s:
+            continue
+        s.add((kind, sc))
+        target = by_art_i if kind == "i" else by_art_c
+        target.setdefault(artist, []).append((sc, kind, sitecode, url))
 
-    def _fetch(kind: str, limit: int) -> List[Tuple[str, str, str, str]]:
-        if limit == 0:
-            return []
-        sql = """
-            SELECT sv.storycode, sv.kind, eu.sitecode, eu.url
-            FROM storyversions sv
-            JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
-            JOIN inducks_entryurl eu ON eu.entrycode = e.entrycode
-            WHERE sv.entirepages <= 1
-              AND sv.kind = ?
-              AND sv.artsummary = ?
-              AND eu.url IS NOT NULL AND eu.url != ''
-            GROUP BY sv.storycode
-            ORDER BY CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END, eu.url DESC
-        """
-        if limit > 0:
-            rows = conn.execute(sql + " LIMIT ?", (kind, app_exact, limit)).fetchall()
+    out: Dict[str, List[Tuple[str, str, str, str]]] = {}
+    for artist in wanted:
+        i_list = by_art_i.get(artist, [])
+        c_list = by_art_c.get(artist, [])
+        if per_artist <= 0:
+            out[artist] = i_list + c_list
         else:
-            rows = conn.execute(sql, (kind, app_exact)).fetchall()
-        return [(r[0], r[1], r[2], r[3]) for r in rows]
-
-    if per_artist <= 0:
-        return _fetch("i", -1) + _fetch("c", -1)
-
-    target_i = int(per_artist * illu_ratio)
-    illu_rows = _fetch("i", target_i)
-    cov_rows = _fetch("c", per_artist - len(illu_rows))
-    if len(illu_rows) + len(cov_rows) < per_artist:
-        extra_i = _fetch("i", per_artist - len(cov_rows))
-        seen = {(r[0], r[3]) for r in illu_rows + cov_rows}
-        for r in extra_i:
-            if (r[0], r[3]) not in seen:
-                illu_rows.append(r)
-                seen.add((r[0], r[3]))
-    return (illu_rows + cov_rows)[:per_artist]
+            target_i = int(per_artist * illu_ratio)
+            picked_i = i_list[:target_i]
+            picked_c = c_list[: max(0, per_artist - len(picked_i))]
+            if len(picked_i) + len(picked_c) < per_artist:
+                picked_i = i_list[: per_artist - len(picked_c)]
+            out[artist] = (picked_i + picked_c)[:per_artist]
+    return out
 
 
 def index_existing_hero_scans(hero_ref_dir: Path) -> Dict[str, Path]:
@@ -157,8 +160,10 @@ def build_artist_dataset(
     lock = threading.Lock()
 
     try:
+        print("Chargement de l'index SQLite des scans dessinateurs (1 requête)...", flush=True)
+        scans_by_artist = query_all_mono_artist_scans(conn, artist_list, per_artist=per_artist)
         for a_idx, artist in enumerate(artist_list, 1):
-            rows = query_mono_artist_scans(conn, artist, per_artist=per_artist)
+            rows = scans_by_artist.get(artist, [])
             stats["planned"] += len(rows)
             if dry_run:
                 n_i = sum(1 for r in rows if r[1] == "i")

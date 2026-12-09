@@ -94,55 +94,54 @@ def discover_all_mono_heroes(conn: sqlite3.Connection, min_scans: int = 3) -> Li
     return [r[0] for r in rows if r[0]]
 
 
-def query_mono_character_scans(
+def query_all_mono_character_scans(
     conn: sqlite3.Connection,
-    hero: str,
-    per_hero: int,
+    heroes: Iterable[str],
+    per_hero: int = 0,
     illu_ratio: float = 0.6,
-) -> List[Tuple[str, str, str, str]]:
+) -> dict[str, List[Tuple[str, str, str, str]]]:
+    """Charge en une seule requête SQLite tous les scans mono-personnage groupés par héros."""
+    wanted = {h for h in heroes if h and h not in ("--", "-", "?")}
+    by_hero_i: dict[str, list[Tuple[str, str, str, str]]] = {}
+    by_hero_c: dict[str, list[Tuple[str, str, str, str]]] = {}
+    seen_sc: dict[str, set[Tuple[str, str]]] = {}
+    sql = """
+        SELECT TRIM(sv.appsummary, ',') AS hero, sv.storycode, sv.kind, eu.sitecode, eu.url
+        FROM storyversions sv
+        JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
+        JOIN inducks_entryurl eu ON eu.entrycode = e.entrycode
+        WHERE sv.entirepages <= 1
+          AND sv.kind IN ('c', 'i')
+          AND sv.appsummary LIKE ',%,'
+          AND sv.appsummary NOT LIKE ',%,%,'
+          AND eu.url IS NOT NULL AND eu.url != ''
+        ORDER BY CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END, eu.url DESC
     """
-    Retourne jusqu'à `per_hero` scans uniques (storycode, kind, sitecode, url)
-    pour `hero` en équilibrant illustrations ('i') et couvertures ('c').
-    Si `per_hero <= 0`, retourne tous les scans disponibles sans limite.
-    """
-    app_exact = f",{hero},"
+    for hero, sc, kind, sitecode, url in conn.execute(sql):
+        if hero not in wanted:
+            continue
+        key = (kind, sc)
+        s = seen_sc.setdefault(hero, set())
+        if key in s:
+            continue
+        s.add(key)
+        target = by_hero_i if kind == "i" else by_hero_c
+        target.setdefault(hero, []).append((sc, kind, sitecode, url))
 
-    def _fetch(kind: str, limit: int) -> List[Tuple[str, str, str, str]]:
-        if limit == 0:
-            return []
-        sql = """
-            SELECT sv.storycode, sv.kind, eu.sitecode, eu.url
-            FROM storyversions sv
-            JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
-            JOIN inducks_entryurl eu ON eu.entrycode = e.entrycode
-            WHERE sv.entirepages <= 1
-              AND sv.kind = ?
-              AND sv.appsummary = ?
-              AND eu.url IS NOT NULL AND eu.url != ''
-            GROUP BY sv.storycode
-            ORDER BY CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END, eu.url DESC
-        """
-        if limit > 0:
-            rows = conn.execute(sql + " LIMIT ?", (kind, app_exact, limit)).fetchall()
+    out: dict[str, List[Tuple[str, str, str, str]]] = {}
+    for hero in wanted:
+        i_list = by_hero_i.get(hero, [])
+        c_list = by_hero_c.get(hero, [])
+        if per_hero <= 0:
+            out[hero] = i_list + c_list
         else:
-            rows = conn.execute(sql, (kind, app_exact)).fetchall()
-        return [(r[0], r[1], r[2], r[3]) for r in rows]
-
-    if per_hero <= 0:
-        return _fetch("i", -1) + _fetch("c", -1)
-
-    target_i = int(per_hero * illu_ratio)
-    illu_rows = _fetch("i", target_i)
-    # Si moins d'illustrations que prévu, compléter avec des couvertures
-    cov_rows = _fetch("c", per_hero - len(illu_rows))
-    if len(illu_rows) + len(cov_rows) < per_hero:
-        extra_i = _fetch("i", per_hero - len(cov_rows))
-        seen = {(r[0], r[3]) for r in illu_rows + cov_rows}
-        for r in extra_i:
-            if (r[0], r[3]) not in seen:
-                illu_rows.append(r)
-                seen.add((r[0], r[3]))
-    return (illu_rows + cov_rows)[:per_hero]
+            target_i = int(per_hero * illu_ratio)
+            picked_i = i_list[:target_i]
+            picked_c = c_list[: max(0, per_hero - len(picked_i))]
+            if len(picked_i) + len(picked_c) < per_hero:
+                picked_i = i_list[: per_hero - len(picked_c)]
+            out[hero] = (picked_i + picked_c)[:per_hero]
+    return out
 
 
 def download_and_prepare(
@@ -197,10 +196,12 @@ def build_dataset(
     lock = threading.Lock()
 
     try:
+        print("Chargement de l'index SQLite des scans Inducks (1 requête)...", flush=True)
+        scans_by_hero = query_all_mono_character_scans(conn, heroes_list, per_hero=per_hero)
         for h_idx, hero in enumerate(heroes_list, 1):
             if not hero or hero in ("--", "-", "?"):
                 continue
-            rows = query_mono_character_scans(conn, hero, per_hero=per_hero)
+            rows = scans_by_hero.get(hero, [])
             stats["planned"] += len(rows)
             if dry_run:
                 n_i = sum(1 for r in rows if r[1] == "i")
