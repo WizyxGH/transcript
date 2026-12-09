@@ -173,15 +173,21 @@ def build_dataset(
     db_path: Path,
     ref_dir: Path,
     heroes: Iterable[str],
-    per_hero: int = 200,
+    per_hero: int = 0,
     color_only: bool = True,
     cover_top_crop: float = 0.0,
     delay: float = 0.05,
     dry_run: bool = False,
 ) -> dict:
-    """Collecte les scans mono-personnage (c + i <= 1 page) depuis Inducks."""
+    """Collecte les scans mono-personnage (c + i <= 1 page) depuis Inducks de manière incrémentale."""
     conn = sqlite3.connect(str(db_path))
     stats = {"downloaded": 0, "cached": 0, "skipped_bw": 0, "errors": 0, "planned": 0}
+    bw_cache_path = ref_dir / ".skipped_bw.txt"
+    seen_bw: set[str] = set()
+    if bw_cache_path.exists():
+        seen_bw = set(bw_cache_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+    new_bw: list[str] = []
+
     try:
         for hero in heroes:
             rows = query_mono_character_scans(conn, hero, per_hero=per_hero)
@@ -193,23 +199,81 @@ def build_dataset(
                 continue
 
             hero_dir = ref_dir / hero
-            for idx, (sc, kind, sitecode, raw_url) in enumerate(rows):
+            for sc, kind, sitecode, raw_url in rows:
                 url = resolve_inducks_scan_url(sitecode, raw_url)
                 if not url:
                     continue
                 safe_sc = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in sc)
-                dest = hero_dir / f"{kind}_{safe_sc}_{idx:03d}.jpg"
+                key_id = f"{hero}/{kind}_{safe_sc}"
+                if color_only and key_id in seen_bw:
+                    stats["skipped_bw"] += 1
+                    continue
+                dest = hero_dir / f"{kind}_{safe_sc}.jpg"
                 try:
                     status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=cover_top_crop)
                     stats[status] = stats.get(status, 0) + 1
+                    if status == "skipped_bw":
+                        seen_bw.add(key_id)
+                        new_bw.append(key_id)
                     if status == "downloaded" and delay > 0:
                         time.sleep(delay)
                 except Exception:
                     stats["errors"] += 1
-            print(f"  [OK] {hero}: {len(rows)} candidats traités (total dl={stats['downloaded']}, cache={stats['cached']}, err={stats['errors']})")
+            print(f"  [OK] {hero}: {len(rows)} candidats traités (dl={stats['downloaded']}, cache={stats['cached']}, err={stats['errors']})")
     finally:
         conn.close()
+        if new_bw:
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            with bw_cache_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(new_bw) + "\n")
     return stats
+
+
+def update_embeddings_incremental(ref_dir: Path, out_npz: Path) -> None:
+    """Met à jour character_embeddings.npz en ne recalculant que les nouvelles images."""
+    import json
+    import numpy as np
+    import torch
+    import embeddings_builder as eb
+
+    all_items = eb.scan_reference_images(str(ref_dir))
+    if not all_items:
+        print("Aucune image trouvée.")
+        return
+
+    if out_npz.exists():
+        data = np.load(str(out_npz), allow_pickle=True)
+        old_embs = data["embeddings"]
+        raw_meta = data["metadata"].tolist()
+        old_meta = json.loads(raw_meta) if isinstance(raw_meta, str) else list(raw_meta)
+        known_paths = {m.get("filepath", "") for m in old_meta}
+        new_items = [
+            it for it in all_items
+            if os.path.relpath(it["filepath"], os.path.dirname(eb.__file__)) not in known_paths
+        ]
+        if not new_items:
+            print("Index déjà à jour (0 nouvelle image à encoder).")
+            return
+        print(f"Mise à jour incrémentale : {len(new_items)} nouvelles images à encoder (sur {len(all_items)}).")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = eb.load_dinov2_model(device=device)
+        new_embs, new_meta = eb.extract_embeddings(new_items, model, device=device)
+        merged_embs = np.vstack([old_embs, new_embs]) if len(new_embs) else old_embs
+        merged_meta = old_meta + new_meta
+        embs, meta, protos, proto_heroes = eb.sanitize_and_build_prototypes(merged_embs, merged_meta)
+        shutil.copy2(out_npz, out_npz.with_suffix(".npz.bak"))
+        np.savez_compressed(
+            str(out_npz),
+            embeddings=embs,
+            metadata=json.dumps(meta, ensure_ascii=False),
+            prototypes=protos,
+            prototype_heroes=json.dumps(proto_heroes, ensure_ascii=False),
+        )
+        print(f"Index mis à jour : {embs.shape} -> {out_npz}")
+        return
+
+    sys.argv = ["embeddings_builder.py", "--ref-dir", str(ref_dir), "--out", str(out_npz)]
+    eb.main()
 
 
 def main() -> None:
@@ -227,7 +291,8 @@ def main() -> None:
     parser.add_argument("--cover-top-crop", type=float, default=0.0, help="Fraction du haut à couper sur les couvertures (défaut: 0.0 pour ne pas couper la tête/chapeau)")
     parser.add_argument("--delay", type=float, default=0.05, help="Pause entre téléchargements (sec)")
     parser.add_argument("--dry-run", action="store_true", help="Afficher uniquement les comptages sans télécharger")
-    parser.add_argument("--build-index", action="store_true", help="Reconstruire character_embeddings.npz après collecte")
+    parser.add_argument("--build-index", action="store_true", help="Mettre à jour character_embeddings.npz (incrémental si déjà présent)")
+    parser.add_argument("--force-rebuild", action="store_true", help="Recalculer tout character_embeddings.npz depuis zéro")
     args = parser.parse_args()
 
     if not args.db or not args.db.exists():
@@ -257,18 +322,23 @@ def main() -> None:
     )
     print(f"Résumé collecte : {stats}")
 
-    if args.build_index and not args.dry_run:
-        if args.out.exists():
-            backup = args.out.with_suffix(".npz.bak")
-            shutil.copy2(args.out, backup)
-            print(f"Sauvegarde de l'index précédent : {backup}")
-        sys.argv = [
-            "embeddings_builder.py",
-            "--ref-dir", str(args.ref_dir),
-            "--out", str(args.out),
-        ]
-        import embeddings_builder
-        embeddings_builder.main()
+    if (args.build_index or args.force_rebuild) and not args.dry_run:
+        if args.force_rebuild:
+            if args.out.exists():
+                backup = args.out.with_suffix(".npz.bak")
+                shutil.copy2(args.out, backup)
+                print(f"Sauvegarde de l'index précédent : {backup}")
+            sys.argv = [
+                "embeddings_builder.py",
+                "--ref-dir", str(args.ref_dir),
+                "--out", str(args.out),
+            ]
+            import embeddings_builder
+            embeddings_builder.main()
+        elif stats["downloaded"] > 0 or not args.out.exists():
+            update_embeddings_incremental(args.ref_dir, args.out)
+        else:
+            print("Aucun nouveau scan téléchargé : index déjà à jour.")
 
 
 if __name__ == "__main__":
