@@ -68,6 +68,29 @@ def is_mostly_grayscale(img: Image.Image, threshold: float = 8.0) -> bool:
     return chroma < threshold and abs(diff_rg) < threshold
 
 
+def discover_all_mono_heroes(conn: sqlite3.Connection, min_scans: int = 3) -> List[str]:
+    """Découvre tous les codes personnages Inducks ayant au moins `min_scans` scans mono-personnage (c/i <= 1p)."""
+    rows = conn.execute(
+        """
+        SELECT TRIM(sv.appsummary, ',') AS hero, COUNT(DISTINCT sv.storycode) AS cnt
+        FROM storyversions sv
+        JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
+        JOIN inducks_entryurl eu ON eu.entrycode = e.entrycode
+        WHERE sv.entirepages <= 1
+          AND sv.kind IN ('c', 'i')
+          AND sv.appsummary LIKE ',%,'
+          AND sv.appsummary NOT LIKE ',%,%,'
+          AND LENGTH(TRIM(sv.appsummary, ',')) >= 1
+          AND eu.url IS NOT NULL AND eu.url != ''
+        GROUP BY hero
+        HAVING cnt >= ?
+        ORDER BY cnt DESC
+        """,
+        (min_scans,),
+    ).fetchall()
+    return [r[0] for r in rows if r[0]]
+
+
 def query_mono_character_scans(
     conn: sqlite3.Connection,
     hero: str,
@@ -77,16 +100,14 @@ def query_mono_character_scans(
     """
     Retourne jusqu'à `per_hero` scans uniques (storycode, kind, sitecode, url)
     pour `hero` en équilibrant illustrations ('i') et couvertures ('c').
+    Si `per_hero <= 0`, retourne tous les scans disponibles sans limite.
     """
-    target_i = int(per_hero * illu_ratio)
-    target_c = per_hero - target_i
     app_exact = f",{hero},"
 
     def _fetch(kind: str, limit: int) -> List[Tuple[str, str, str, str]]:
-        if limit <= 0:
+        if limit == 0:
             return []
-        rows = conn.execute(
-            """
+        sql = """
             SELECT sv.storycode, sv.kind, eu.sitecode, eu.url
             FROM storyversions sv
             JOIN inducks_entry e ON e.storyversioncode = sv.storyversioncode
@@ -97,12 +118,17 @@ def query_mono_character_scans(
               AND eu.url IS NOT NULL AND eu.url != ''
             GROUP BY sv.storycode
             ORDER BY CASE WHEN eu.sitecode = 'webusers' THEN 0 ELSE 1 END, eu.url DESC
-            LIMIT ?
-            """,
-            (kind, app_exact, limit),
-        ).fetchall()
+        """
+        if limit > 0:
+            rows = conn.execute(sql + " LIMIT ?", (kind, app_exact, limit)).fetchall()
+        else:
+            rows = conn.execute(sql, (kind, app_exact)).fetchall()
         return [(r[0], r[1], r[2], r[3]) for r in rows]
 
+    if per_hero <= 0:
+        return _fetch("i", -1) + _fetch("c", -1)
+
+    target_i = int(per_hero * illu_ratio)
     illu_rows = _fetch("i", target_i)
     # Si moins d'illustrations que prévu, compléter avec des couvertures
     cov_rows = _fetch("c", per_hero - len(illu_rows))
@@ -194,7 +220,9 @@ def main() -> None:
     parser.add_argument("--ref-dir", type=Path, default=DEFAULT_REF_DIR, help="Dossier de sortie des images")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_NPZ, help="Index .npz de sortie")
     parser.add_argument("--heroes", nargs="+", default=DEFAULT_HEROES, help="Codes personnages Inducks à collecter")
-    parser.add_argument("--per-hero", type=int, default=200, help="Nombre max d'images par personnage")
+    parser.add_argument("--all-heroes", action="store_true", help="Collecter tous les personnages Inducks ayant des scans mono-personnage")
+    parser.add_argument("--min-scans", type=int, default=3, help="Seuil min de scans avec --all-heroes (défaut: 3)")
+    parser.add_argument("--per-hero", type=int, default=0, help="Nombre max d'images par personnage (0 = sans limite, défaut: 0)")
     parser.add_argument("--include-bw", action="store_true", help="Inclure aussi les scans noir et blanc")
     parser.add_argument("--cover-top-crop", type=float, default=0.0, help="Fraction du haut à couper sur les couvertures (défaut: 0.0 pour ne pas couper la tête/chapeau)")
     parser.add_argument("--delay", type=float, default=0.05, help="Pause entre téléchargements (sec)")
@@ -206,12 +234,21 @@ def main() -> None:
         print(f"Erreur : base Inducks introuvable ({args.db}). Précisez --db.", file=sys.stderr)
         sys.exit(1)
 
+    heroes_list = args.heroes
+    if args.all_heroes:
+        c_tmp = sqlite3.connect(str(args.db))
+        try:
+            heroes_list = discover_all_mono_heroes(c_tmp, min_scans=args.min_scans)
+        finally:
+            c_tmp.close()
+        print(f"Personnages découverts (>= {args.min_scans} scans) : {len(heroes_list)}")
+
     print(f"Base Inducks : {args.db}")
     print(f"Dossier références : {args.ref_dir}")
     stats = build_dataset(
         db_path=args.db,
         ref_dir=args.ref_dir,
-        heroes=args.heroes,
+        heroes=heroes_list,
         per_hero=args.per_hero,
         color_only=not args.include_bw,
         cover_top_crop=args.cover_top_crop,
