@@ -286,10 +286,10 @@ Chacune de ces règles a son test dans `server/test/regressions.test.js`.
 - **Ratés de TelDrive** : une erreur d'entrée/sortie passagère (`EIO`, `ETIMEDOUT`…) sur `T:` est réessayée 2 fois à 30 s d'intervalle avant de déclarer l'archive illisible. Une archive restée illisible n'est pas enregistrée : la prochaine exécution la reprend.
 - **Protection anti-blocage UnRAR** : Gestion des archives corrompues avec timeout et drapeaux non-bloquants (`-y`) pour empêcher tout blocage sur `stdin`.
 
-## Datasets Vision Inducks (`apps/disney-comics-vision`)
+## Datasets Vision Inducks (`apps/vision`)
 
-Les scripts de constitution des datasets visuels (`build_inducks_vision_dataset.py`, `build_inducks_artist_dataset.py`, `embeddings_builder.py`, `test_bg_isolation.py`, `benchmark_vision.py`) ainsi que les modèles partagés (`character_embeddings.npz`, `artist_embeddings.npz`, `yolov8n.pt`) ont été isolés dans le dépôt dédié [`apps/disney-comics-vision`](../disney-comics-vision/README.md).
-Un lien de répertoire (`pipeline/models`) pointe vers `disney-comics-vision/pipeline/models` pour les workers OCR locaux.
+Les scripts de constitution des datasets visuels (`build_inducks_vision_dataset.py`, `build_inducks_artist_dataset.py`, `embeddings_builder.py`, `test_bg_isolation.py`, `benchmark_vision.py`) ainsi que les modèles partagés (`character_embeddings.npz`, `artist_embeddings.npz`, `yolov8n.pt`) ont été isolés dans le dépôt dédié [`apps/vision`](../vision/README.md).
+Un lien de répertoire (`pipeline/models`) pointe vers `vision/pipeline/models` pour les workers OCR locaux.
 
 ## API
 
