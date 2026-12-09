@@ -18,10 +18,10 @@ Inducks (inducks_entry)   ──segment-library─▶  page → entrycode + titr
 ```text
 apps/transcript/
 ├── pipeline/                     # Moteur Python unifié (Vision + OCR + Structuration)
-│   ├── vision/                   # Découpage cases, détection personnages YOLOv8, locuteurs
+│   ├── vision/                   # Découpage cases, détection personnages YOLOv8, locuteurs, datasets Inducks
 │   ├── ocr/                      # PaddleOCR, normalisation et clustering des bulles
 │   ├── core/                     # Extraction archives (CBZ/CBR), mémoire, orchestrateur
-│   ├── models/                   # yolov8n.pt (6.5 Mo), index vectoriel Inducks (72 Mo)
+│   ├── models/                   # yolov8n.pt, character_embeddings.npz, artist_embeddings.npz
 │   └── cli.py                    # Point d'entrée CLI (python -m pipeline.cli)
 ├── server/                       # Serveur Node.js / Express (API REST, FTS5, Turso sync)
 ├── client/                       # Interface web Vite + React
@@ -285,6 +285,18 @@ Chacune de ces règles a son test dans `server/test/regressions.test.js`.
 - **Lecture minimale sur TelDrive** : sur `T:`, chaque octet lu est un téléchargement. Une CBZ est listée depuis son répertoire central, à la fin du fichier (quelques Ko), au lieu d'être lue entière (23 s par CBZ de 88 Mo, ~9 h pour 1 480 archives). Un fichier chiffré par TelDrive est reconnu à son en-tête `TELDRIVE` (8 octets) et écarté en ~2 s, sans lancer UnRAR (15 s puis timeout).
 - **Ratés de TelDrive** : une erreur d'entrée/sortie passagère (`EIO`, `ETIMEDOUT`…) sur `T:` est réessayée 2 fois à 30 s d'intervalle avant de déclarer l'archive illisible. Une archive restée illisible n'est pas enregistrée : la prochaine exécution la reprend.
 - **Protection anti-blocage UnRAR** : Gestion des archives corrompues avec timeout et drapeaux non-bloquants (`-y`) pour empêcher tout blocage sur `stdin`.
+
+## Datasets Vision Inducks (`pipeline/vision/`)
+
+Deux scripts construisent et maintiennent de façon **incrémentale** les index vectoriels DINOv2 à partir de `inducks_cache.db` (scans `<= 1 page`, illustrations `i` + couvertures `c` en couleur) :
+
+- **Personnages (`character_embeddings.npz`)** — `pipeline/vision/build_inducks_vision_dataset.py` :
+  - Collecte les scans **mono-personnage** (`appsummary = ',CODE,'`) pour tous les personnages Inducks (`--all-heroes`), ignore les scans N&B (`.skipped_bw.txt`), journalise les erreurs (`.errors.log`) et met à jour l'index incrémentalement.
+  - Première construction complète : `python pipeline/vision/build_inducks_vision_dataset.py --all-heroes --force-rebuild`
+  - Mise à jour incrémentale (après ajout de nouveaux scans sur Inducks) : `python pipeline/vision/build_inducks_vision_dataset.py --all-heroes --build-index`
+- **Dessinateurs & Origines (`artist_embeddings.npz`)** — `pipeline/vision/build_inducks_artist_dataset.py` :
+  - Collecte les scans **mono-dessinateur** (`artsummary = ',CODE,'`) avec préfixe d'origine (`I`, `D`, `F`, `H`, `W`…), réutilise en priorité les scans déjà présents dans `references_inducks`, et génère les prototypes par dessinateur et par origine.
+  - Exécution : `python pipeline/vision/build_inducks_artist_dataset.py --build-index`
 
 ## API
 
