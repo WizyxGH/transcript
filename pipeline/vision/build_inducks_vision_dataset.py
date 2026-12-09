@@ -183,13 +183,16 @@ def build_dataset(
     conn = sqlite3.connect(str(db_path))
     stats = {"downloaded": 0, "cached": 0, "skipped_bw": 0, "errors": 0, "planned": 0}
     bw_cache_path = ref_dir / ".skipped_bw.txt"
+    err_log_path = ref_dir / ".errors.log"
     seen_bw: set[str] = set()
     if bw_cache_path.exists():
         seen_bw = set(bw_cache_path.read_text(encoding="utf-8", errors="ignore").splitlines())
     new_bw: list[str] = []
+    err_lines: list[str] = []
+    heroes_list = list(heroes)
 
     try:
-        for hero in heroes:
+        for h_idx, hero in enumerate(heroes_list, 1):
             rows = query_mono_character_scans(conn, hero, per_hero=per_hero)
             stats["planned"] += len(rows)
             if dry_run:
@@ -199,7 +202,8 @@ def build_dataset(
                 continue
 
             hero_dir = ref_dir / hero
-            for sc, kind, sitecode, raw_url in rows:
+            total_h = len(rows)
+            for idx, (sc, kind, sitecode, raw_url) in enumerate(rows, 1):
                 url = resolve_inducks_scan_url(sitecode, raw_url)
                 if not url:
                     continue
@@ -207,25 +211,41 @@ def build_dataset(
                 key_id = f"{hero}/{kind}_{safe_sc}"
                 if color_only and key_id in seen_bw:
                     stats["skipped_bw"] += 1
-                    continue
-                dest = hero_dir / f"{kind}_{safe_sc}.jpg"
-                try:
-                    status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=cover_top_crop)
-                    stats[status] = stats.get(status, 0) + 1
-                    if status == "skipped_bw":
-                        seen_bw.add(key_id)
-                        new_bw.append(key_id)
-                    if status == "downloaded" and delay > 0:
-                        time.sleep(delay)
-                except Exception:
-                    stats["errors"] += 1
-            print(f"  [OK] {hero}: {len(rows)} candidats traités (dl={stats['downloaded']}, cache={stats['cached']}, err={stats['errors']})")
+                else:
+                    dest = hero_dir / f"{kind}_{safe_sc}.jpg"
+                    try:
+                        status = download_and_prepare(url, dest, kind=kind, color_only=color_only, cover_top_crop=cover_top_crop)
+                        stats[status] = stats.get(status, 0) + 1
+                        if status == "skipped_bw":
+                            seen_bw.add(key_id)
+                            new_bw.append(key_id)
+                        if status == "downloaded" and delay > 0:
+                            time.sleep(delay)
+                    except Exception as exc:
+                        stats["errors"] += 1
+                        err_lines.append(f"{hero}\t{sc}\t{url}\t{type(exc).__name__}: {exc}")
+                        if stats["errors"] <= 5:
+                            print(f"\n  [!] Erreur {hero} {sc}: {type(exc).__name__}: {exc}", flush=True)
+
+                if idx == 1 or idx % 10 == 0 or idx == total_h:
+                    print(
+                        f"\r  [{h_idx}/{len(heroes_list)} {hero}] {idx}/{total_h} "
+                        f"| dl={stats['downloaded']} cache={stats['cached']} bw={stats['skipped_bw']} err={stats['errors']}   ",
+                        end="",
+                        flush=True,
+                    )
+            print(flush=True)
     finally:
         conn.close()
         if new_bw:
             ref_dir.mkdir(parents=True, exist_ok=True)
             with bw_cache_path.open("a", encoding="utf-8") as fh:
                 fh.write("\n".join(new_bw) + "\n")
+        if err_lines:
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            with err_log_path.open("w", encoding="utf-8") as fh:
+                fh.write("\n".join(err_lines) + "\n")
+            print(f"  [!] Détail des {len(err_lines)} erreur(s) enregistré dans : {err_log_path}", flush=True)
     return stats
 
 
