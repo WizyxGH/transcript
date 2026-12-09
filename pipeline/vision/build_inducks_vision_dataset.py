@@ -61,10 +61,9 @@ def resolve_inducks_scan_url(sitecode: str, raw_url: str) -> str:
 def is_mostly_grayscale(img: Image.Image, threshold: float = 8.0) -> bool:
     """Détecte les scans noir et blanc pour privilégier les références couleur."""
     rgb = img.convert("RGB").resize((64, 64))
-    r, g, b = rgb.split()
-    diff_rg = ImageStat.Stat(Image.eval(r, lambda x: x)).mean[0] - ImageStat.Stat(g).mean[0]
-    # Mesure pixel à pixel de l'écart max entre canaux
-    px = list(rgb.getdata())
+    r, g, _ = rgb.split()
+    diff_rg = ImageStat.Stat(r).mean[0] - ImageStat.Stat(g).mean[0]
+    px = list(rgb.get_flattened_data() if hasattr(rgb, "get_flattened_data") else rgb.getdata())
     chroma = sum(max(abs(c[0] - c[1]), abs(c[1] - c[2]), abs(c[0] - c[2])) for c in px) / max(1, len(px))
     return chroma < threshold and abs(diff_rg) < threshold
 
