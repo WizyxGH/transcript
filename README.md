@@ -286,17 +286,10 @@ Chacune de ces règles a son test dans `server/test/regressions.test.js`.
 - **Ratés de TelDrive** : une erreur d'entrée/sortie passagère (`EIO`, `ETIMEDOUT`…) sur `T:` est réessayée 2 fois à 30 s d'intervalle avant de déclarer l'archive illisible. Une archive restée illisible n'est pas enregistrée : la prochaine exécution la reprend.
 - **Protection anti-blocage UnRAR** : Gestion des archives corrompues avec timeout et drapeaux non-bloquants (`-y`) pour empêcher tout blocage sur `stdin`.
 
-## Datasets Vision Inducks (`pipeline/vision/`)
+## Datasets Vision Inducks (`apps/disney-comics-vision`)
 
-Deux scripts construisent et maintiennent de façon **incrémentale** les index vectoriels DINOv2 à partir de `inducks_cache.db` (scans `<= 1 page`, illustrations `i` + couvertures `c` en couleur) :
-
-- **Personnages (`character_embeddings.npz`)** — `pipeline/vision/build_inducks_vision_dataset.py` :
-  - Collecte les scans **mono-personnage** (`appsummary = ',CODE,'`) pour tous les personnages Inducks (`--all-heroes`), ignore les scans N&B (`.skipped_bw.txt`), journalise les erreurs (`.errors.log`) et met à jour l'index incrémentalement.
-  - Première construction complète : `python pipeline/vision/build_inducks_vision_dataset.py --all-heroes --force-rebuild`
-  - Mise à jour incrémentale (après ajout de nouveaux scans sur Inducks) : `python pipeline/vision/build_inducks_vision_dataset.py --all-heroes --build-index`
-- **Dessinateurs & Origines (`artist_embeddings.npz`)** — `pipeline/vision/build_inducks_artist_dataset.py` :
-  - Collecte les scans **mono-dessinateur** (`artsummary = ',CODE,'`) avec préfixe d'origine (`I`, `D`, `F`, `H`, `W`…), réutilise en priorité les scans déjà présents dans `references_inducks`, et génère les prototypes par dessinateur et par origine.
-  - Exécution : `python pipeline/vision/build_inducks_artist_dataset.py --build-index`
+Les scripts de constitution des datasets visuels (`build_inducks_vision_dataset.py`, `build_inducks_artist_dataset.py`, `embeddings_builder.py`, `test_bg_isolation.py`, `benchmark_vision.py`) ainsi que les modèles partagés (`character_embeddings.npz`, `artist_embeddings.npz`, `yolov8n.pt`) ont été isolés dans le dépôt dédié [`apps/disney-comics-vision`](../disney-comics-vision/README.md).
+Un lien de répertoire (`pipeline/models`) pointe vers `disney-comics-vision/pipeline/models` pour les workers OCR locaux.
 
 ## API
 

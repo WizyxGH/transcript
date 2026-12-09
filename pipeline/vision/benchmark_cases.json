@@ -1,9 +1,0 @@
-[
-  {
-    "name": "fr_JM_3886-87_cover",
-    "archive": "C:/Users/starl/Downloads/fr_JM_3886-87.cbz",
-    "page_index": 0,
-    "expected_xapp": ["DD", "HDL", "MM"],
-    "expected_origin": "F"
-  }
-]
