@@ -22,6 +22,7 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '../../../../..');
 const AH_ENV_CANDIDATES = [
   process.env.ARCHIVING_HELPER_ENV,
+  path.join(ROOT, 'Automatisations', 'Archiving-Helper', '.env'),
   path.join(ROOT, 'Automatisations', 'Archiving-Helper', 'tools', 'download-files', '.env'),
   path.join(ROOT, 'Automatisations', 'Archiving-Helper', 'download-files', '.env'),
 ].filter(Boolean);

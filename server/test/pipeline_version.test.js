@@ -107,7 +107,7 @@ test('API endpoints: backward compatibility for flat text search and structured 
 
   const structuredMock = JSON.stringify({
     panel_count: 2,
-    panels: [{ panel_index: 1, elements: [{ type: 'speech', speaker: 'DD', text: 'CIAO PAPERINO' }] }],
+    panels: [{ panel_index: 1, characters_present: ['DD', 'US'], elements: [{ type: 'speech', speaker: 'DD', text: 'CIAO PAPERINO' }] }],
   });
 
   saveOcrResult(db, 1, {
@@ -184,6 +184,24 @@ test('API endpoints: backward compatibility for flat text search and structured 
 
   const searchNotFound = await core.handleSearch(adapter, { speaker: 'UNKNOWN_CHAR' });
   assert.equal(searchNotFound.body.total, 0);
+
+  // 6b. ?character= filter, /characters, /quotes
+  const searchChar = await core.handleSearch(adapter, { character: 'US' });
+  assert.equal(searchChar.status, 200);
+  assert.equal(searchChar.body.total, 1);
+  assert.equal(searchChar.body.hits[0].id, 2);
+
+  const charsRes = await core.handleCharacters(adapter, { code: 'it/TL 3704' });
+  assert.equal(charsRes.status, 200);
+  assert.equal(charsRes.body.v2Pages, 1);
+  assert.equal(charsRes.body.characters[0].character, 'DD');
+  assert.equal(charsRes.body.characters[0].dialogues, 1);
+
+  const quotesRes = await core.handleQuotes(adapter, { speaker: 'DD', q: 'ciao' });
+  assert.equal(quotesRes.status, 200);
+  assert.equal(quotesRes.body.total, 1);
+  assert.equal(quotesRes.body.quotes[0].text, 'CIAO PAPERINO');
+  assert.equal(quotesRes.body.quotes[0].panel_index, 1);
 
   // 7. parsed=1 returns structured as native JS object
   const pageParsed = await core.handlePage(adapter, { id: 2, parsed: '1' });

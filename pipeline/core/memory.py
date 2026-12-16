@@ -2,7 +2,6 @@
 pipeline.core.memory — Surveillance de la mémoire RAM disponible pour éviter tout plantage OOM.
 """
 
-import sys
 import time
 
 try:

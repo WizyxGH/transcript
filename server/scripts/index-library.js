@@ -13,7 +13,7 @@
  *   node scripts/index-library.js --limit 5 --list-only
  *   node scripts/index-library.js --report
  */
-const path = require('path');
+const _path = require('path');
 const {
   LIBRARY_ROOT, listArchives, parseArchiveName, makeMatcher, listPagesRetrying,
 } = require('../library');
@@ -84,7 +84,10 @@ async function main() {
   const knownArchives = new Set(
     db.prepare('SELECT DISTINCT archive FROM page').pluck().all()
   );
-  console.log(`  already registered: ${knownArchives.size} archives (will be skipped in 0 ms)`);
+  const knownIssues = new Set(
+    db.prepare('SELECT DISTINCT issuecode FROM page').pluck().all()
+  );
+  console.log(`  already registered: ${knownArchives.size} archives / ${knownIssues.size} issues (will be skipped in 0 ms)`);
 
   const stats = { matched: 0, unmatched: 0, badName: 0, pages: 0, registered: 0, failed: 0, cached: 0 };
   const unmatched = [];
@@ -101,8 +104,8 @@ async function main() {
     }
     stats.matched++;
 
-    // Instant skip for already indexed archives
-    if (knownArchives.has(a.file)) {
+    // Instant skip for already indexed archives or duplicate issuecode
+    if (knownArchives.has(a.file) || knownIssues.has(issuecode)) {
       stats.cached++;
       if (!args.listOnly && (i % 50 === 0 || i === archives.length - 1)) {
         process.stdout.write(`\r  ${i + 1}/${archives.length} archives · ${stats.cached} cached · ${stats.registered} new   `);
@@ -125,6 +128,7 @@ async function main() {
       country: a.country,
       languagecode: langOf(issuecode),
     });
+    knownIssues.add(issuecode);
     stats.registered += added;
 
     if (!args.listOnly && (i % 10 === 0 || i === archives.length - 1)) {

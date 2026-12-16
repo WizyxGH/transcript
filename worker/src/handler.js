@@ -134,7 +134,8 @@ export function createHandler(database) {
       });
       const res = respond(out, origin, 300);
       if (cache && out.status === 200) {
-        ctx?.waitUntil ? ctx.waitUntil(cache.put(request, res.clone())) : cache.put(request, res.clone()).catch(() => {});
+        if (ctx?.waitUntil) ctx.waitUntil(cache.put(request, res.clone()));
+        else cache.put(request, res.clone()).catch(() => {});
       }
       return res;
     } catch (e) {

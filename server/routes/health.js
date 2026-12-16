@@ -89,7 +89,7 @@ function groupByPublication(perIssue, pubOf) {
       avg_confidence: g.done_pages ? +(conf_sum / g.done_pages).toFixed(3) : null,
       completion_rate: g.total_pages > 0 ? ((g.done_pages / g.total_pages) * 100).toFixed(1) + '%' : '0.0%',
     }))
-    .sort((a, b) => b.total_pages - a.total_pages);
+    .toSorted((a, b) => b.total_pages - a.total_pages);
 }
 
 function getCoverageStats() {

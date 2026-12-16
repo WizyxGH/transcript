@@ -21,7 +21,6 @@ import numpy as np
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 # Importer torch en premier pour éviter le conflit OpenMP/DLL sous Windows
-import torch
 
 try:
     import paddle
@@ -33,10 +32,8 @@ except Exception:
 
 try:
     from pipeline.vision.characters import segment_panels_adaptive, PageCharacterDetector, LIVING_CLASSES
-    from pipeline.vision.inducks_fusion import DIALOGUE_PATTERNS
 except ImportError:
     from page_character_detector import segment_panels_adaptive, PageCharacterDetector, LIVING_CLASSES
-    from multimodal_character_fusion import DIALOGUE_PATTERNS
 
 
 # Mot-clés narratifs courants (italien, français, anglais)
@@ -174,15 +171,15 @@ class ComicDialogueSpeakerExtractor:
     l'intégralité du texte structuré par case, avec attribution du locuteur.
     """
 
-    def __init__(self, lang: str = "it"):
+    def __init__(self, lang: str = "it", init_ocr: bool = True):
         self.lang = lang
         self.char_detector = PageCharacterDetector()
-        if HAS_PADDLE:
+        if init_ocr and HAS_PADDLE:
             self.ocr = PaddleOCR(use_angle_cls=False, lang=lang, use_gpu=False, show_log=False)
         else:
             self.ocr = None
 
-    def process_page(self, img_input: Any) -> Dict[str, Any]:
+    def process_page(self, img_input: Any, raw_ocr_lines: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         if isinstance(img_input, (str, Path)):
             img = Image.open(str(img_input)).convert("RGB")
             page_name = Path(img_input).name
@@ -195,22 +192,23 @@ class ComicDialogueSpeakerExtractor:
         # Étape 1 : Découpage adaptatif des cases
         panels = segment_panels_adaptive(img)
 
-        # Étape 2 : OCR complet de la planche
-        raw_ocr_lines = []
-        if self.ocr:
-            ocr_res = self.ocr.ocr(np.array(img), cls=False)
-            if ocr_res and ocr_res[0]:
-                for line in ocr_res[0]:
-                    box_pts, (text, conf) = line
-                    bx1 = min(pt[0] for pt in box_pts)
-                    by1 = min(pt[1] for pt in box_pts)
-                    bx2 = max(pt[0] for pt in box_pts)
-                    by2 = max(pt[1] for pt in box_pts)
-                    raw_ocr_lines.append({
-                        "text": text,
-                        "conf": conf,
-                        "bbox": (int(bx1), int(by1), int(bx2), int(by2))
-                    })
+        # Étape 2 : OCR complet de la planche (ou réutilisation des lignes déjà extraites)
+        if raw_ocr_lines is None:
+            raw_ocr_lines = []
+            if self.ocr:
+                ocr_res = self.ocr.ocr(np.array(img), cls=False)
+                if ocr_res and ocr_res[0]:
+                    for line in ocr_res[0]:
+                        box_pts, (text, conf) = line
+                        bx1 = min(pt[0] for pt in box_pts)
+                        by1 = min(pt[1] for pt in box_pts)
+                        bx2 = max(pt[0] for pt in box_pts)
+                        by2 = max(pt[1] for pt in box_pts)
+                        raw_ocr_lines.append({
+                            "text": text,
+                            "conf": conf,
+                            "bbox": (int(bx1), int(by1), int(bx2), int(by2))
+                        })
 
         # Étape 3 : Traitement case par case
         structured_panels = []
@@ -330,10 +328,10 @@ class ComicDialogueSpeakerExtractor:
 def format_as_screenplay(result: Dict[str, Any]) -> str:
     """Formatte le résultat en script de lecture clair et lisible."""
     lines = []
-    lines.append(f"═══════════════════════════════════════════════════════")
+    lines.append("═══════════════════════════════════════════════════════")
     lines.append(f"📖 TRANSCRIPTION STRUCTURÉE : {result['page']}")
     lines.append(f"Dimensions: {result['page_dimensions']['width']}x{result['page_dimensions']['height']} | {result['panel_count']} cases détectées")
-    lines.append(f"═══════════════════════════════════════════════════════\n")
+    lines.append("═══════════════════════════════════════════════════════\n")
 
     for p in result["panels"]:
         chars = ", ".join(p["characters_present"]) if p["characters_present"] else "Aucun personnage détecté"
@@ -359,9 +357,12 @@ def format_as_screenplay(result: Dict[str, Any]) -> str:
                 else:
                     lines.append(f"│   📝 [DÉCOR/TEXTE] : {txt}")
 
-        lines.append(f"└───\n")
+        lines.append("└───\n")
 
     return "\n".join(lines)
+
+
+DialogueSpeakerExtractor = ComicDialogueSpeakerExtractor
 
 
 if __name__ == "__main__":

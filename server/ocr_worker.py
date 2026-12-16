@@ -40,6 +40,7 @@ from PIL import Image
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+os.environ.setdefault("FLAGS_use_mkldnn", "0")
 # Empêche Paddle de préallouer toute la VRAM du GPU (essentiel en multi-worker sur 4 Go)
 os.environ.setdefault("FLAGS_allocator_strategy", "auto_growth")
 os.environ.setdefault("FLAGS_fraction_of_gpu_memory_to_use", "0.45")
@@ -52,12 +53,23 @@ os.environ.setdefault("FLAGS_gpu_memory_limit_mb", "3000")
 # Enable CUDA / cuDNN third-party dynamic libraries (e.g. cudnn64_8.dll) on Windows
 if sys.platform == "win32":
     try:
-        torch_lib = Path(sys.executable).parent / "Lib" / "site-packages" / "torch" / "lib"
-        if torch_lib.exists():
-            os.add_dll_directory(str(torch_lib))
-            os.environ["PATH"] = str(torch_lib) + os.pathsep + os.environ.get("PATH", "")
+        site_pkgs = Path(sys.executable).parent / "Lib" / "site-packages"
+        dll_dirs = [site_pkgs / "torch" / "lib"]
+        nvidia_dir = site_pkgs / "nvidia"
+        if nvidia_dir.exists():
+            dll_dirs.extend(p / "bin" for p in nvidia_dir.iterdir() if p.is_dir())
+        for d in dll_dirs:
+            if d.exists():
+                os.add_dll_directory(str(d))
+                os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
     except Exception:
         pass
+
+# Import torch before paddle/cv2 on Windows to avoid OpenMP/shm.dll WinError 127
+try:
+    import torch  # noqa: F401
+except Exception:
+    pass
 
 # A PYTHONPATH pointing at another venv (an agent runtime, for instance) shadows
 # Paddle's own pydantic and the pipeline dies on `No module named
@@ -75,6 +87,7 @@ if _inherited:
             sys.path.remove(_entry)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import languages  # noqa: E402  (needs the path above)
 
 # Only the scan images go off C:. Derived data stays with the app, under
@@ -93,6 +106,7 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 # Projets/Automatisations. ARCHIVING_HELPER_ENV overrides both sides.
 AH_ENV_CANDIDATES = [
     Path(os.environ["ARCHIVING_HELPER_ENV"]) if os.environ.get("ARCHIVING_HELPER_ENV") else None,
+    Path(__file__).resolve().parents[5] / "Automatisations" / "Archiving-Helper" / ".env",
     Path(__file__).resolve().parents[5] / "Automatisations" / "Archiving-Helper" / "tools" / "download-files" / ".env",
     Path(__file__).resolve().parents[5] / "Automatisations" / "Archiving-Helper" / "download-files" / ".env",
 ]
@@ -125,6 +139,8 @@ INDUCKS_DB_DIR = Path(_config("TRANSCRIPT_DB_DIR", str(Path(__file__).resolve().
 # sent the OCR to an old copy of the database while the API read the real one.
 SEARCH_DB = Path(_config("SEARCH_DB", str(INDUCKS_DB_DIR / "search.sqlite")))
 EXTRACT_DIR = Path(_config("SCRATCH_DIR", _config("TARGET_ARCHIVE_PATH", r"D:\Duckburg Archives\Disney comics")))
+if EXTRACT_DIR.drive and not Path(EXTRACT_DIR.drive + "\\").exists():
+    EXTRACT_DIR = Path(tempfile.gettempdir()) / "transcript_scratch"
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".webp")
 
@@ -169,12 +185,132 @@ def get_teldrive_client():
     return _TELDRIVE_CLIENT
 
 
-def ensure_archive_from_teldrive(archive_str):
-    """If archive is not accessible locally, download it directly from TelDrive."""
+LOCAL_ARCHIVE_MIRRORS = [
+    p.strip() for p in _config("LOCAL_ARCHIVE_MIRRORS", r"D:\Duckburg Archives\Disney comics").split(os.pathsep) if p.strip()
+]
+_VERIFIED_LOCAL_CACHE = {}
+_TELDRIVE_CATALOG_CACHE = None
+
+
+def _get_teldrive_catalog():
+    """Load cached TelDrive catalog { '/disney comics/...': {'size': int, ...} } if available."""
+    global _TELDRIVE_CATALOG_CACHE
+    if _TELDRIVE_CATALOG_CACHE is not None:
+        return _TELDRIVE_CATALOG_CACHE
+    _TELDRIVE_CATALOG_CACHE = {}
+    candidates = [
+        AH_ENV.parent / ".cache" / "teldrive_catalog.json",
+        Path(__file__).resolve().parents[5] / "Automatisations" / "Archiving-Helper" / "tools" / "download-files" / ".cache" / "teldrive_catalog.json",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                for item in (raw.values() if isinstance(raw, dict) else raw):
+                    folder = str(item.get("folder", "")).rstrip("/")
+                    name = str(item.get("name", ""))
+                    if folder and name and "size" in item:
+                        _TELDRIVE_CATALOG_CACHE[f"{folder}/{name}".lower()] = item
+                break
+            except Exception:
+                pass
+    return _TELDRIVE_CATALOG_CACHE
+
+
+def _archive_relative_path(archive_str):
+    """Strip known library root prefixes (T:\\Disney comics\\, etc.) to get Country\\Series\\file."""
+    s = str(archive_str)
+    low = s.lower().replace("/", "\\")
+    prefixes = [
+        "t:\\disney comics\\",
+        str(_config("TARGET_ARCHIVE_PATH", "")).lower().replace("/", "\\").rstrip("\\") + "\\",
+        *[m.lower().replace("/", "\\").rstrip("\\") + "\\" for m in LOCAL_ARCHIVE_MIRRORS],
+    ]
+    for pref in prefixes:
+        if pref and pref != "\\" and low.startswith(pref):
+            return s[len(pref):]
+    return None
+
+
+def resolve_local_archive(archive_str):
+    """Return local path on disk (original path or D: mirror) if present, else None."""
     local_p = Path(archive_str)
-    if local_p.exists():
+    if not str(archive_str).lower().startswith("t:") and local_p.exists():
         return str(local_p)
 
+    rel = _archive_relative_path(archive_str)
+    if rel:
+        for mirror in LOCAL_ARCHIVE_MIRRORS:
+            cand = Path(mirror) / rel
+            if cand.exists():
+                return str(cand)
+
+    if local_p.exists():
+        return str(local_p)
+    return None
+
+
+def _list_archive_images(local_path):
+    """Return sorted list of image member names inside a local .cbz/.zip or .cbr/.rar."""
+    p = Path(local_path)
+    ext = p.suffix.lower()
+    if ext in (".cbz", ".zip"):
+        with zipfile.ZipFile(p) as z:
+            return [n for n in z.namelist() if n.lower().endswith(IMAGE_EXT) and not n.startswith("__MACOSX")]
+    if ext in (".cbr", ".rar"):
+        unrar = find_unrar()
+        if not unrar:
+            return []
+        res = subprocess.run(
+            [unrar, "lb", "-p-", "-y", str(p)],
+            capture_output=True, text=True, input="", timeout=20,
+        )
+        if res.returncode != 0:
+            return []
+        return [l.strip() for l in res.stdout.splitlines() if l.strip().lower().endswith(IMAGE_EXT)]
+    return []
+
+
+def archive_matches_db(db, archive_str, local_path):
+    """Verify a local mirror archive is strictly identical to TelDrive (exact byte size) & search.sqlite (same pages)."""
+    key = (archive_str, local_path)
+    if key in _VERIFIED_LOCAL_CACHE:
+        return _VERIFIED_LOCAL_CACHE[key]
+    try:
+        # 1. Strict byte-size check against TelDrive catalog when archive comes from T:\Disney comics\...
+        rel = _archive_relative_path(archive_str)
+        catalog = _get_teldrive_catalog()
+        if not rel or not catalog:
+            _VERIFIED_LOCAL_CACHE[key] = False
+            return False
+        td_key = f"/disney comics/{Path(rel).as_posix()}".lower()
+        td_entry = catalog.get(td_key)
+        if not td_entry or Path(local_path).stat().st_size != int(td_entry["size"]):
+            _VERIFIED_LOCAL_CACHE[key] = False
+            return False
+
+        # 2. Exact page-list check against search.sqlite
+        db_pages = [r[0] for r in db.execute("SELECT pagename FROM page WHERE archive = ? ORDER BY pageno", (archive_str,)).fetchall()]
+        arc_pages = _list_archive_images(local_path)
+        db_names = {Path(p).name.lower() for p in db_pages}
+        arc_names = {Path(p).name.lower() for p in arc_pages}
+        ok = bool(db_pages) and len(db_pages) == len(arc_pages) and db_names == arc_names
+    except Exception:
+        ok = False
+    _VERIFIED_LOCAL_CACHE[key] = ok
+    return ok
+
+
+def ensure_archive_from_teldrive(archive_str, local_only=False):
+    """Use local disk / D: mirror if available; otherwise download from TelDrive unless local_only."""
+    resolved = resolve_local_archive(archive_str)
+    if resolved:
+        return resolved
+
+    if local_only:
+        raise FileNotFoundError(f"Local-only mode: archive not found on disk/D: mirror: {archive_str}")
+
+    local_p = Path(archive_str)
     client = get_teldrive_client()
     if not client:
         raise FileNotFoundError(f"Local archive not found: {archive_str} (and TelDriveClient unavailable)")
@@ -285,9 +421,9 @@ def _is_storage_failure(error, archive_path=None):
     return False
 
 
-def _extract_to(archive_path, dest_dir):
+def _extract_to(archive_path, dest_dir, local_only=False):
     """Unpack an issue archive into dest_dir."""
-    archive_path = ensure_archive_from_teldrive(archive_path)
+    archive_path = ensure_archive_from_teldrive(archive_path, local_only=local_only)
     p = Path(archive_path)
     ext = p.suffix.lower()
     dest_dir = Path(dest_dir)
@@ -322,9 +458,10 @@ class IssueExtractor:
     eliminating idle transition times between issues.
     """
 
-    def __init__(self, scratch_dir):
+    def __init__(self, scratch_dir, local_only=False):
         self.scratch_dir = Path(scratch_dir)
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        self.local_only = local_only
         self.current_archive = None
         self.archive_dir = None
         self._lock = threading.Lock()
@@ -384,7 +521,7 @@ class IssueExtractor:
             def _bg_task():
                 t0 = time.time()
                 try:
-                    _extract_to(next_archive_str, target_dir)
+                    _extract_to(next_archive_str, target_dir, local_only=self.local_only)
                     dt = time.time() - t0
                     print(f"  [prefetch] Ready in background: {base_archive} ({dt:.1f}s)", flush=True)
                 except Exception as ex:
@@ -443,7 +580,7 @@ class IssueExtractor:
                 self.archive_dir = self.scratch_dir / f"extracted_{safe_name}"
                 self.archive_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    _extract_to(archive_str, self.archive_dir)
+                    _extract_to(archive_str, self.archive_dir, local_only=self.local_only)
                     self.current_archive = archive_str
                 except Exception as ex:
                     self.failed_archive = archive_str
@@ -485,6 +622,20 @@ def _lang_for_rec(rec_model, default_lang="latin"):
     return default_lang
 
 
+def _cuda_usable(paddle):
+    """True only if Paddle has CUDA AND required cuDNN runtime DLLs can actually be loaded."""
+    if not paddle.is_compiled_with_cuda():
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        for dll in ("cudnn64_8.dll",):
+            try:
+                ctypes.WinDLL(dll)
+            except OSError:
+                return False
+    return True
+
+
 def build_ocr(detector, rec_model=None, rec_batch_num=8):
     """Build a PaddleOCR pipeline for one detector + recogniser model.
 
@@ -498,17 +649,24 @@ def build_ocr(detector, rec_model=None, rec_batch_num=8):
     import paddle
     from paddleocr import PaddleOCR
 
-    use_cuda = paddle.is_compiled_with_cuda()
+    use_cuda = _cuda_usable(paddle)
     if use_cuda:
         try:
             paddle.device.set_device('gpu')
+        except Exception:
+            use_cuda = False
+    if not use_cuda:
+        if paddle.is_compiled_with_cuda():
+            print("[ocr] GPU disabled (cudnn64_8.dll missing) — using CPU", flush=True)
+        try:
+            paddle.device.set_device('cpu')
         except Exception:
             pass
 
     # Support both PaddleOCR 2.x and PaddleOCR 3.x
     if hasattr(PaddleOCR, "ocr") and not hasattr(PaddleOCR, "predict"):
         lang = _lang_for_rec(rec_model, "latin")
-        ocr = PaddleOCR(use_angle_cls=False, lang=lang, use_gpu=use_cuda, show_log=False, rec_batch_num=rec_batch_num)
+        ocr = PaddleOCR(use_angle_cls=False, lang=lang, use_gpu=use_cuda, enable_mkldnn=False, show_log=False, rec_batch_num=rec_batch_num)
     else:
         cfg = {"text_detection_model_name": f"PP-OCRv5_{detector}_det"}
         if rec_model:
@@ -792,7 +950,7 @@ def _group_balloons(lines):
     return groups
 
 
-def ocr_page(ocr, image_path, max_dim_cap=960):
+def ocr_page(ocr, image_path, max_dim_cap=960, return_lines=False):
     """Run OCR on one page (supporting both PaddleOCR 2.x and 3.x).
 
     Returns (text, mean_confidence, n_boxes, ms, width, height) where text holds
@@ -801,6 +959,7 @@ def ocr_page(ocr, image_path, max_dim_cap=960):
     """
     t0 = time.time()
     w = h = None
+    inv_scale = 1.0
     target_path = str(image_path)
     temp_downscaled = None
 
@@ -816,6 +975,7 @@ def ocr_page(ocr, image_path, max_dim_cap=960):
             max_dim = max(w, h)
             if max_dim > max_dim_cap:
                 scale = max_dim_cap / max_dim
+                inv_scale = 1.0 / scale
                 new_w, new_h = int(w * scale), int(h * scale)
                 resample = getattr(Image, "Resampling", Image).BILINEAR
                 im_resized = im.resize((new_w, new_h), resample=resample)
@@ -837,8 +997,8 @@ def ocr_page(ocr, image_path, max_dim_cap=960):
                 t = (t or "").strip()
                 if not t:
                     continue
-                xs = [float(pt[0]) for pt in box]
-                ys = [float(pt[1]) for pt in box]
+                xs = [float(pt[0]) * inv_scale for pt in box]
+                ys = [float(pt[1]) * inv_scale for pt in box]
                 lines.append({
                     "text": t,
                     "score": float(score),
@@ -856,8 +1016,8 @@ def ocr_page(ocr, image_path, max_dim_cap=960):
                 t = (raw or "").strip()
                 if not t or polys is None or i >= len(polys):
                     continue
-                xs = [float(v) for v in polys[i][:, 0]]
-                ys = [float(v) for v in polys[i][:, 1]]
+                xs = [float(v) * inv_scale for v in polys[i][:, 0]]
+                ys = [float(v) * inv_scale for v in polys[i][:, 1]]
                 lines.append({
                     "text": t,
                     "score": float(scores[i]) if i < len(scores) else 0.0,
@@ -877,7 +1037,22 @@ def ocr_page(ocr, image_path, max_dim_cap=960):
     else:
         text, mean = "", 0.0
 
-    return text, mean, len(lines), int((time.time() - t0) * 1000), w, h
+    ms = int((time.time() - t0) * 1000)
+    if return_lines:
+        return text, mean, len(lines), ms, w, h, lines
+    return text, mean, len(lines), ms, w, h
+
+
+_V2_EXTRACTOR = None
+
+
+def get_v2_extractor():
+    """Lazy-load the unified v2 vision + speaker extractor (reusing PaddleOCR from ocr_worker)."""
+    global _V2_EXTRACTOR
+    if _V2_EXTRACTOR is None:
+        from pipeline.vision.speakers import DialogueSpeakerExtractor
+        _V2_EXTRACTOR = DialogueSpeakerExtractor(init_ocr=False)
+    return _V2_EXTRACTOR
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -958,7 +1133,7 @@ def story_page_sql():
     return f"(kind IN ({kinds}) OR (COALESCE(kind, '') = '' AND title IS NOT NULL))"
 
 
-def pending_pages(db, limit, issuecode=None, country=None, max_issues=None, stories_only=False, worker_id=0, num_workers=1, reprocess=False):
+def pending_pages(db, limit, issuecode=None, country=None, max_issues=None, stories_only=False, worker_id=0, num_workers=1, reprocess=False, local_only=False):
     """Pending pages, in scan order, optionally filtered."""
     where = ["state = 'done' AND (pipeline_version IS NULL OR pipeline_version < 2)"] if reprocess else ["state = 'pending'"]
     if stories_only:
@@ -972,11 +1147,32 @@ def pending_pages(db, limit, issuecode=None, country=None, max_issues=None, stor
         params.append(country)
     clause = " AND ".join(where)
 
+    if local_only:
+        arch_rows = db.execute(
+            f"SELECT DISTINCT archive FROM page WHERE {clause} ORDER BY issuecode", params
+        ).fetchall()
+        verified_archives = []
+        verified_pages = 0
+        target_pages = limit if limit > 0 else 200
+        for r in arch_rows:
+            arch = r[0]
+            local_path = resolve_local_archive(arch)
+            if local_path and archive_matches_db(db, arch, local_path):
+                verified_archives.append(arch)
+                cnt = db.execute(f"SELECT COUNT(*) FROM page WHERE {clause} AND archive = ?", (*params, arch)).fetchone()[0]
+                verified_pages += cnt
+                if verified_pages >= target_pages:
+                    break
+        if not verified_archives:
+            return []
+        clause += f" AND archive IN ({','.join('?' * len(verified_archives))})"
+        params.extend(verified_archives)
+
     # Restrict to assigned issues if running in multi-worker mode
     if num_workers > 1:
         import zlib
         issue_rows = db.execute(
-            f"SELECT DISTINCT issuecode FROM page WHERE {clause} ORDER BY issuecode"
+            f"SELECT DISTINCT issuecode FROM page WHERE {clause} ORDER BY issuecode", params
         ).fetchall()
         assigned_issues = [
             r[0] for r in issue_rows
@@ -1113,6 +1309,10 @@ def main():
                     help="show issues that need a v2 pipeline repass and exit")
     ap.add_argument("--reprocess", action="store_true",
                     help="process pages that already have state='done' but pipeline_version < 2")
+    ap.add_argument("--v1", action="store_true",
+                    help="run flat-text v1 OCR only (skip v2 panel/character/speaker structuring)")
+    ap.add_argument("--local-only", action="store_true",
+                    help="only process archives available locally / on D: mirror matching search.sqlite (no TelDrive download)")
     ap.add_argument("--no-supervise", action="store_true",
                     help="internal: run the OCR loop in this process (set by the supervisor)")
     args = ap.parse_args()
@@ -1122,7 +1322,7 @@ def main():
     # its memory cap); with --continuous or --all this process only supervises a
     # child and restarts it, so a long run needs no external loop.
     if (args.continuous or args.all) and not args.no_supervise:
-        child = [sys.executable, os.path.abspath(__file__), *sys.argv[1:], "--no-supervise"]
+        child = [sys.executable, "-u", os.path.abspath(__file__), *sys.argv[1:], "--no-supervise"]
         sys.exit(supervise(child))
 
     if args.no_supervise:
@@ -1182,7 +1382,7 @@ def main():
     cur_model = None
     ocr = None
     worker_label = f"[w{args.worker_id}/{args.num_workers}] " if args.num_workers > 1 else ""
-    extractor = IssueExtractor(EXTRACT_DIR / f"worker_{args.worker_id}")
+    extractor = IssueExtractor(EXTRACT_DIR / f"worker_{args.worker_id}", local_only=args.local_only)
 
     try:
         while True:
@@ -1191,7 +1391,7 @@ def main():
                 db, limit, args.issue, country=args.country,
                 max_issues=args.max_issues, stories_only=args.stories_only,
                 worker_id=args.worker_id, num_workers=args.num_workers,
-                reprocess=args.reprocess
+                reprocess=args.reprocess, local_only=args.local_only
             )
             beat()
             if not pages:
@@ -1233,7 +1433,8 @@ def main():
                 try:
                     img = extractor.get_page(p["archive"], p["pagename"])
                 except Exception as e:
-                    if not _storage_responds(p["archive"]):
+                    actual_arch = resolve_local_archive(p["archive"]) or p["archive"]
+                    if not _storage_responds(actual_arch):
                         # The library is a network mount (rclone/teldrive): when its
                         # server drops, every page would fail the same way and the
                         # queue would be burnt. Leave it pending and retry later.
@@ -1287,12 +1488,35 @@ def main():
                         except Exception:
                             pass
                     if next_archive:
-                        extractor.trigger_prefetch(next_archive)
+                        if not args.local_only or resolve_local_archive(next_archive):
+                            extractor.trigger_prefetch(next_archive)
 
                 try:
-                    text, conf, n, ms, w, h = ocr_page(ocr, img)
+                    if args.v1:
+                        text, conf, n, ms, w, h = ocr_page(ocr, img)
+                        pipeline_ver = 1
+                        structured_text = None
+                        engine_name = f"paddle-{args.detector}"
+                        v2_info = ""
+                    else:
+                        t_v2 = time.time()
+                        text, conf, n, ms_ocr, w, h, raw_lines = ocr_page(ocr, img, return_lines=True)
+                        ocr_lines = [
+                            {
+                                "text": l["text"],
+                                "conf": l["score"],
+                                "bbox": (int(l["x0"]), int(l["y0"]), int(l["x1"]), int(l["y1"])),
+                            }
+                            for l in raw_lines
+                        ]
+                        structured = get_v2_extractor().process_page(img, raw_ocr_lines=ocr_lines)
+                        structured_text = json.dumps(structured, ensure_ascii=False)
+                        ms = int((time.time() - t_v2) * 1000)
+                        pipeline_ver = 2
+                        engine_name = f"paddle-{args.detector}+vision"
+                        v2_info = f" [v2: {structured.get('panel_count', 0)} cases]"
                 except Exception as e:
-                    if _is_cuda_oom(e):
+                    if _is_cuda_oom(e) or "could not create a primitive" in str(e) or isinstance(e, MemoryError):
                         # Once memory is exhausted every later page fails the same way:
                         # restart the process with fresh memory instead of failing the
                         # queue. A page that does it repeatedly is given up on alone.
@@ -1321,11 +1545,12 @@ def main():
                     continue
 
                 will_index = bool(text.strip()) and conf >= floor
-                store(db, p["id"], text, conf, n, ms, w, h, f"paddle-{args.detector}", floor)
+                store(db, p["id"], text, conf, n, ms, w, h, engine_name, floor,
+                      pipeline_version=pipeline_ver, structured_text=structured_text)
                 ok += 1
                 indexed += 1 if will_index else 0
                 flag = "" if will_index else "  (below floor, not indexed)"
-                print(f"  {worker_label}[{i}/{len(pages)}] {label}: {n} boxes, conf {conf:.3f}, {ms/1000:.1f}s{flag}", flush=True)
+                print(f"  {worker_label}[{i}/{len(pages)}] {label}: {n} boxes, conf {conf:.3f}, {ms/1000:.1f}s{v2_info}{flag}", flush=True)
 
                 # Commit in batches of 10 pages and collect memory
                 if i % 10 == 0 or i == len(pages):

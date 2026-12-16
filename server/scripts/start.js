@@ -70,7 +70,7 @@ async function apiRunning() {
  */
 function running(pattern) {
   const r = spawnSync('powershell.exe', ['-NoProfile', '-Command',
-    `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '${pattern}' -and $_.ProcessId -ne ${process.pid} -and $_.Name -notmatch '^(powershell|pwsh)\.exe$' } | ForEach-Object { $_.ProcessId }`,
+    `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '${pattern}' -and $_.ProcessId -ne ${process.pid} -and $_.Name -notmatch '^(powershell|pwsh).exe$' } | ForEach-Object { $_.ProcessId }`,
   ], { encoding: 'utf8' });
   return (r.stdout || '').split(/\s+/).filter(Boolean);
 }
@@ -101,7 +101,7 @@ async function ensureLibrary() {
  * Start one part. Its output goes to the console and to its log, every line stamped.
  * `keepAlive`: start it again whenever it stops. `then`: run once it has exited.
  */
-function launch(name, cmd, args, { keepAlive = false, then = null } = {}, previousDelay = 0) {
+function launch(name, cmd, args, { keepAlive = false, onExit = null } = {}, previousDelay = 0) {
   const log = logFile(name);
   const write = (out, line) => {
     const stamped = `${stamp()} [${name}] ${line}\n`;
@@ -129,11 +129,11 @@ function launch(name, cmd, args, { keepAlive = false, then = null } = {}, previo
     write(process.stdout, `arrêté (code ${code}${signal ? `, signal ${signal}` : ''}) après ${Math.round(ran / 1000)} s`);
     log.end();
     if (stopping) return;
-    if (then) then(code);
+    if (onExit) onExit(code);
     if (!keepAlive) return;
     const delay = restartDelayMs(ran, previousDelay);
     say(`${name} relancé dans ${Math.round(delay / 1000)} s`);
-    setTimeout(() => !stopping && launch(name, cmd, args, { keepAlive, then }, delay), delay);
+    setTimeout(() => !stopping && launch(name, cmd, args, { keepAlive, onExit }, delay), delay);
   });
 }
 
@@ -150,7 +150,7 @@ async function main() {
   if (running('index-library|segment-library').length) say('indexation déjà en route');
   else {
     launch('index', process.execPath, ['scripts/index-library.js'], {
-      then: () => launch('index', process.execPath, ['scripts/segment-library.js']),
+      onExit: () => launch('index', process.execPath, ['scripts/segment-library.js']),
     });
   }
 

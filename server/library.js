@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { execFileSync } = require('child_process');
-const Database = require('better-sqlite3');
+const _Database = require('better-sqlite3');
 const { getCoaDb } = require('./db');
 const { SCAN_LIBRARY } = require('./config');
 
@@ -274,12 +274,12 @@ function listArchiveImages(archiveFile) {
     const out = execFileSync(unrar, ['lb', '-p-', '-y', archiveFile], {
       encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true, input: '', timeout: 15000,
     });
-    return out.split(/\r?\n/).filter((l) => l.trim() && IMAGE_RE.test(l)).sort(naturalCompare);
+    return out.split(/\r?\n/).filter((l) => l.trim() && IMAGE_RE.test(l)).toSorted(naturalCompare);
   }
   return listZipEntries(archiveFile)
     .map((e) => e.name)
     .filter((n) => IMAGE_RE.test(n) && !n.startsWith('__MACOSX'))
-    .sort(naturalCompare);
+    .toSorted(naturalCompare);
 }
 
 /**

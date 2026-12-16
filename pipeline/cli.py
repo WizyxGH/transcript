@@ -8,7 +8,7 @@ import json
 import sys
 from pathlib import Path
 
-from pipeline.config import CURRENT_PIPELINE_VERSION, SEARCH_DB_PATH
+from pipeline.config import SEARCH_DB_PATH
 from pipeline.core.orchestrator import PageOrchestrator
 from pipeline.vision.speakers import format_as_screenplay
 

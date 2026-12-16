@@ -11,7 +11,7 @@ Traite une planche complète en combinant :
 import json
 import time
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 from PIL import Image
 
 from pipeline.config import CURRENT_PIPELINE_VERSION

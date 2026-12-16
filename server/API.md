@@ -71,6 +71,7 @@ Effectue une recherche plein texte par mots-clés dans les bulles de dialogue de
 | :--- | :--- | :--- | :--- | :--- |
 | `q` | `string` | Non* | Mots ou phrase recherchée (insensible à la casse et aux accents). Optionnel si un filtre (`speaker`, `type`, etc.) est présent | `tondeuse`, `angle d'or` |
 | `speaker` | `string` | Non | Filtre par personnage / locuteur attribué dans les bulles (ex: code Inducks `DD`, `MK`, `DP`...) | `DD`, `MK` |
+| `character` | `string` | Non | Filtre par personnage détecté visuellement dans une case (`characters_present`), y compris sans dialogue | `DD`, `US` |
 | `type` | `string` | Non | Filtre par typologie d'élément textuel (`speech`, `narrative`, `sound_effect`, `header`) | `speech`, `sound_effect` |
 | `entries` | `boolean` | Non | Accepté pour compatibilité : `entries` (regroupement par entrée Inducks, calculé sur **toutes** les pages trouvées) est toujours renvoyé, avec `entryTotal` | `1` |
 | `country` | `string` | Non | Filtre par pays de publication | `France`, `Italy` |
@@ -214,6 +215,27 @@ Statut d'indexation par numéro/parution.
 #### Champs par issue :
 - `issuecode`, `country`, `languagecode`, `pages`, `done`, `pending`, `failed`, `indexed`
 - `pending_repass` : Nombre de pages nécessitant une repasse vers le dernier pipeline.
+
+---
+
+### `GET /api/search/characters`
+Liste les personnages détectés visuellement et les locuteurs sur les planches v2, triés par fréquence (`dialogues`, `panels`, `pages`).
+
+#### Paramètres optionnels :
+- `code` / `issue` / `entry` / `storycode` / `title` : Restreint à un numéro, une entrée ou une histoire.
+- `country` : Restreint à un pays.
+- `limit` : Nombre maximal de personnages retournés (défaut `100`, max `1000`).
+
+---
+
+### `GET /api/search/quotes`
+Recherche ciblée au niveau de la **bulle** (retourne les répliques exactes au lieu des pages entières).
+
+#### Paramètres :
+- `speaker` : Code du personnage locuteur (`DD`, `US`, `MK`…).
+- `q` : Mots recherchés dans le texte de la bulle.
+- `type` : Typologie (`speech`, `narrative`, `sound_effect`, `header`).
+- `country`, `issue`, `entry`, `character`, `limit`, `offset`.
 
 ---
 

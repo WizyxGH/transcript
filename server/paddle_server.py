@@ -1,7 +1,6 @@
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
 os.environ['FLAGS_enable_pir_api'] = '0'
-import sys
 import logging
 from flask import Flask, request, jsonify
 from paddleocr import PaddleOCR

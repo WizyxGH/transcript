@@ -120,7 +120,7 @@ function main() {
   const db = getSearchDb();
 
   const t0 = Date.now();
-  const { entries, pageCount, unsegmented, chars } = buildExport(db, args);
+  const { entries, pageCount, unsegmented, chars: _chars } = buildExport(db, args);
   const payload = {
     // Version marker: IBB rebuilds its table only when this changes, the same way
     // quotationsTable.ts versions on `${text.length}:${hash(text)}`.

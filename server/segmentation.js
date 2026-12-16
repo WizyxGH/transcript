@@ -54,9 +54,9 @@ function parsePosition(position) {
 function segmentIssue(entries, pageCount) {
   const parsed = entries.map((e) => ({ ...e, pos: parsePosition(e.position) }));
 
-  const pages = parsed.filter((e) => e.pos.shape === SHAPE.PAGE).sort((a, b) => a.pos.page - b.pos.page);
+  const pages = parsed.filter((e) => e.pos.shape === SHAPE.PAGE).toSorted((a, b) => a.pos.page - b.pos.page);
   const lettered = parsed.filter((e) => e.pos.shape === SHAPE.LETTERED)
-    .sort((a, b) => a.pos.order.localeCompare(b.pos.order));
+    .toSorted((a, b) => a.pos.order.localeCompare(b.pos.order));
   const subdivs = parsed.filter((e) => e.pos.shape === SHAPE.SUBDIVISION);
 
   if (!pages.length) {

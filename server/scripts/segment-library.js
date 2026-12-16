@@ -13,7 +13,7 @@
  */
 const { getCoaDb } = require('../db');
 const { getSearchDb } = require('../searchdb');
-const { segmentIssue, lookupByPage } = require('../segmentation');
+const { segmentIssue, lookupByPage: _lookupByPage } = require('../segmentation');
 
 function parseArgs(argv) {
   const out = { issue: null, report: false };

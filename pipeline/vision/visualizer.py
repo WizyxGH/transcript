@@ -7,7 +7,7 @@ Génère une image annotée avec :
 """
 
 import os
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple
 from PIL import Image, ImageDraw, ImageFont
 
 

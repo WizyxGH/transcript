@@ -81,6 +81,7 @@ function parseSearchFilters(query) {
   if (query.entry) filters.entrycode = String(query.entry);
   if (query.kind) filters.kind = String(query.kind);
   if (query.speaker) filters.speaker = String(query.speaker).trim();
+  if (query.character) filters.character = String(query.character).trim();
   if (query.type) filters.type = String(query.type).trim();
   if (isTrue(query.stories_only)) filters.stories_only = true;
   if (query.min_confidence) filters.min_confidence = parseFloat(query.min_confidence);
@@ -112,6 +113,14 @@ function buildSearchFilter(filters) {
       WHERE UPPER(json_extract(elem.value, '$.speaker')) = UPPER(?)
     ))`);
     params.push(filters.speaker);
+  }
+  if (filters.character) {
+    where.push(`(p.structured_text IS NOT NULL AND EXISTS (
+      SELECT 1 FROM json_each(p.structured_text, '$.panels') AS pnl,
+           json_each(json_extract(pnl.value, '$.characters_present')) AS chr
+      WHERE UPPER(chr.value) = UPPER(?)
+    ))`);
+    params.push(filters.character);
   }
   if (filters.type) {
     where.push(`(p.structured_text IS NOT NULL AND EXISTS (
@@ -240,7 +249,7 @@ async function searchEntries(db, match, filters = {}, { limit = MAX_ENTRIES } = 
       storycode: r.storycode || null,
       hits: Number(r.hits),
       // Sorted page numbers show the extent of the entry, not relevance noise.
-      pages: String(r.pages || '').split(',').filter(Boolean).map(Number).sort((a, b) => a - b),
+      pages: String(r.pages || '').split(',').filter(Boolean).map(Number).toSorted((a, b) => a - b),
       firstSnippet: readable(snippets.get(Number(r.bestId))),
       maxConfidence: r.maxConfidence,
     })),
@@ -425,7 +434,7 @@ async function handleSearch(db, query) {
   const q = query.q;
   const match = toMatchExpression(q);
   const filters = parseSearchFilters(query);
-  const hasFilter = Boolean(filters.speaker || filters.type || filters.country || filters.issuecode || filters.entrycode || filters.kind);
+  const hasFilter = Boolean(filters.speaker || filters.character || filters.type || filters.country || filters.issuecode || filters.entrycode || filters.kind);
 
   if (!match && !hasFilter) return json({ query: q || '', terms: [], total: 0, hits: [], entries: [] });
 
@@ -640,7 +649,7 @@ function groupByEntry(pages, inducksEntries = []) {
     }
     groups.get(key).pages.push(p);
   }
-  return [...groups.values()].sort((a, b) => a.order - b.order);   // stable: scan order otherwise
+  return [...groups.values()].toSorted((a, b) => a.order - b.order);   // stable: scan order otherwise
 }
 
 /** GET /api/search/progress — `options.progress` replaces the live count (hosted stats). */
@@ -683,6 +692,149 @@ async function handlePage(db, query, options = {}) {
   return json(out);
 }
 
+/** GET /api/search/characters — character & speaker frequencies across v2 pages (optionally scoped). */
+async function handleCharacters(db, query = {}, options = {}) {
+  const where = ['pipeline_version >= 2', 'structured_text IS NOT NULL'];
+  const params = [];
+  let scope = null;
+
+  const code = query.code || query.issue || query.entry;
+  if (code || query.storycode || query.title) {
+    const resolved = await resolvePagesQuery(db, code, {
+      storycode: query.storycode, title: query.title, findStory: options.findStory,
+    });
+    if (!resolved) {
+      return json({ error: 'Unknown identifier', scope: code || query.storycode || query.title }, 404);
+    }
+    where.push(resolved.whereSql);
+    params.push(...resolved.params);
+    scope = { type: resolved.type, issuecode: resolved.issuecode || null, entrycode: resolved.entrycode || null, title: resolved.title || null };
+  } else if (query.country) {
+    where.push('country = ?');
+    params.push(String(query.country));
+    scope = { type: 'country', country: String(query.country) };
+  }
+
+  const rows = await db.all(`
+    SELECT id, structured_text FROM page
+    WHERE ${where.join(' AND ')}
+  `, params);
+
+  const stats = new Map();
+  const ensure = (ch) => {
+    if (!stats.has(ch)) stats.set(ch, { character: ch, dialogues: 0, panels: 0, pageIds: new Set() });
+    return stats.get(ch);
+  };
+
+  for (const row of rows) {
+    const parsed = safeJsonParse(row.structured_text);
+    const panels = parsed?.panels || [];
+    for (const pnl of panels) {
+      const seenInPanel = new Set();
+      for (const ch of pnl.characters_present || []) {
+        if (!ch) continue;
+        const entry = ensure(String(ch));
+        if (!seenInPanel.has(ch)) {
+          entry.panels += 1;
+          seenInPanel.add(ch);
+        }
+        entry.pageIds.add(row.id);
+      }
+      for (const el of pnl.elements || pnl.dialogues || []) {
+        if (!el?.speaker) continue;
+        const sp = String(el.speaker);
+        const entry = ensure(sp);
+        entry.dialogues += 1;
+        if (!seenInPanel.has(sp)) {
+          entry.panels += 1;
+          seenInPanel.add(sp);
+        }
+        entry.pageIds.add(row.id);
+      }
+    }
+  }
+
+  const limit = Math.min(parseInt(query.limit, 10) || 100, 1000);
+  const characters = [...stats.values()]
+    .map((s) => ({ character: s.character, dialogues: s.dialogues, panels: s.panels, pages: s.pageIds.size }))
+    .toSorted((a, b) => (b.dialogues - a.dialogues) || (b.panels - a.panels) || a.character.localeCompare(b.character));
+
+  return json({
+    scope,
+    v2Pages: rows.length,
+    totalCharacters: characters.length,
+    characters: characters.slice(0, limit),
+  });
+}
+
+/** GET /api/search/quotes?speaker=DD&q=… — balloon-level dialogue/element search. */
+async function handleQuotes(db, query = {}) {
+  const q = query.q ? String(query.q).trim() : '';
+  const match = q ? toMatchExpression(q) : null;
+  const filters = parseSearchFilters(query);
+  const hasFilter = Boolean(filters.speaker || filters.character || filters.type || filters.country || filters.issuecode || filters.entrycode || filters.kind);
+  if (!match && !hasFilter) {
+    return json({ query: q, speaker: null, type: null, total: 0, limit: 50, offset: 0, quotes: [] });
+  }
+
+  const limit = Math.min(parseInt(query.limit, 10) || 50, MAX_HITS);
+  const offset = Math.max(parseInt(query.offset, 10) || 0, 0);
+  const { extra, params } = buildSearchFilter(filters);
+
+  const sql = match
+    ? `SELECT p.id, p.issuecode, p.entrycode, p.pageno, p.title, p.storycode, p.structured_text
+       FROM page_fts JOIN page p ON p.id = page_fts.rowid
+       WHERE page_fts MATCH ? AND p.structured_text IS NOT NULL${extra}
+       ORDER BY bm25(page_fts), p.issuecode, p.pageno LIMIT 500`
+    : `SELECT p.id, p.issuecode, p.entrycode, p.pageno, p.title, p.storycode, p.structured_text
+       FROM page p
+       WHERE p.structured_text IS NOT NULL${extra}
+       ORDER BY p.issuecode, p.pageno LIMIT 500`;
+
+  const rows = await db.all(sql, match ? [match, ...params] : params);
+  const terms = q ? q.toLowerCase().split(/\s+/).filter(Boolean) : [];
+  const speakerUpper = filters.speaker ? filters.speaker.toUpperCase() : null;
+  const typeLower = filters.type ? filters.type.toLowerCase() : null;
+
+  const allQuotes = [];
+  for (const r of rows) {
+    const parsed = safeJsonParse(r.structured_text);
+    for (const pnl of parsed?.panels || []) {
+      for (const el of pnl.elements || pnl.dialogues || []) {
+        if (speakerUpper && String(el.speaker || '').toUpperCase() !== speakerUpper) continue;
+        if (typeLower && String(el.type || '').toLowerCase() !== typeLower) continue;
+        const elText = String(el.text || '').trim();
+        if (!elText) continue;
+        if (terms.length && !terms.every((t) => elText.toLowerCase().includes(t))) continue;
+        allQuotes.push({
+          pageId: r.id,
+          issuecode: r.issuecode,
+          entrycode: r.entrycode || null,
+          pageno: r.pageno,
+          title: r.title || null,
+          storycode: r.storycode || null,
+          panel_index: pnl.panel_index ?? null,
+          type: el.type || 'speech',
+          speaker: el.speaker || null,
+          speaker_confidence: el.speaker_confidence ?? null,
+          confidence: el.confidence ?? null,
+          text: elText,
+        });
+      }
+    }
+  }
+
+  return json({
+    query: q,
+    speaker: filters.speaker || null,
+    type: filters.type || null,
+    total: allQuotes.length,
+    limit,
+    offset,
+    quotes: allQuotes.slice(offset, offset + limit),
+  });
+}
+
 /** Read-only routes, relative to /api/search; both hosts mount exactly these. */
 const ROUTES = {
   '': (db, query) => handleSearch(db, query),
@@ -690,6 +842,8 @@ const ROUTES = {
   '/progress': (db, _query, options) => handleProgress(db, options),
   '/issues': (db, query, options) => handleIssues(db, query, options),
   '/page': handlePage,
+  '/characters': handleCharacters,
+  '/quotes': (db, query) => handleQuotes(db, query),
 };
 
 /** Adapter over a libsql client (Turso): the hosted API and the tests use it. */
@@ -738,6 +892,8 @@ module.exports = {
   handleProgress,
   handleIssues,
   handlePage,
+  handleCharacters,
+  handleQuotes,
   PAGE_FIELDS,
   ROUTES,
   libsqlAdapter,

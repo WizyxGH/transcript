@@ -2,12 +2,9 @@
 pipeline — Disney Comics Transcription & Semantic Vision Package.
 """
 
-import sys
-import os
-
 # Windows OpenMP / PyTorch DLL precedence: import torch before paddle/cv2 to avoid WinError 127
 try:
-    import torch
+    import torch  # noqa: F401
 except Exception:
     pass
 

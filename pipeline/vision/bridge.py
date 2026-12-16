@@ -10,10 +10,10 @@ from typing import List, Tuple, Dict, Optional
 from PIL import Image
 
 try:
-    from pipeline.vision.inducks_fusion import MultiModalCharacterFusion, DEFAULT_INDEX_PATH
+    from pipeline.vision.inducks_fusion import MultiModalCharacterFusion
     from pipeline.vision.visualizer import draw_detection_annotations
 except ImportError:
-    from multimodal_character_fusion import MultiModalCharacterFusion, DEFAULT_INDEX_PATH
+    from multimodal_character_fusion import MultiModalCharacterFusion
     from visualizer import draw_detection_annotations
 
 _FUSION_SINGLETON: Optional[MultiModalCharacterFusion] = None

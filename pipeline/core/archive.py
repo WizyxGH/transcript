@@ -2,7 +2,6 @@
 pipeline.core.archive — Extraction performante des tomes de BD (CBZ, CBR, ZIP, RAR).
 """
 
-import os
 import shutil
 import subprocess
 import zipfile

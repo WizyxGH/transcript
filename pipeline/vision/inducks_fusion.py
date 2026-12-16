@@ -9,14 +9,17 @@ Combine :
 6. Les règles strictes de formatage Bolderbast (hero et [xapp:...]).
 """
 
-import os
 import re
 from typing import Dict, List, Tuple, Optional, Set
 import numpy as np
 from PIL import Image
 
-from page_character_detector import PageCharacterDetector, DEFAULT_INDEX_PATH
-from search_character import MAJOR_DISNEY_CHARACTERS
+try:
+    from pipeline.vision.characters import PageCharacterDetector, DEFAULT_INDEX_PATH
+    from pipeline.vision.search_character import MAJOR_DISNEY_CHARACTERS
+except ImportError:
+    from page_character_detector import PageCharacterDetector, DEFAULT_INDEX_PATH
+    from search_character import MAJOR_DISNEY_CHARACTERS
 
 # Univers Inducks principaux
 UNIVERSE_DUCKS = {"DD", "US", "HDL", "DA", "FE", "PK", "GL", "GY", "BB", "MDS", "RKD", "LVD", "GD", "GU", "Battista", "Lusky", "FZ"}

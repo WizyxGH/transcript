@@ -4,11 +4,7 @@ Découpe les cases, localise les personnages, extrait les embeddings DINOv2 et c
 la liste des personnages présents (xapp) et le héro probable de la page.
 """
 
-import os
-import json
-import argparse
 from typing import List, Dict, Tuple, Optional
-import numpy as np
 from PIL import Image
 
 try:
@@ -48,7 +44,6 @@ class PageCharacterDetector:
                 for r in results:
                     for b in r.boxes:
                         name = self.yolo_model.names[int(b.cls[0])]
-                        conf = float(b.conf[0])
                         if name in LIVING_CLASSES:
                             x1, y1, x2, y2 = [int(v) for v in b.xyxy[0].tolist()]
                             if (x2 - x1) >= 30 and (y2 - y1) >= 30:

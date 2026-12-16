@@ -28,7 +28,7 @@ const remoteClient = createClient({ url: pathToFileURL(path.join(dir, 'hosted.db
 const L = searchdb.sqliteAdapter(local);
 const R = core.libsqlAdapter(remoteClient);
 const FLOOR = 0.8;
-const sync = (remote = remoteClient) => hosted.syncHosted(local, remote, { floor: FLOOR });
+const sync = (remote = remoteClient) => hosted.syncHosted(local, remote, { floor: FLOOR, forceStats: true });
 
 after(() => {
   remoteClient.close();
@@ -80,7 +80,7 @@ test('first push copies pages, index and statistics; answers match the local API
     assert.deepEqual(b, a, `${route} ${JSON.stringify(query)}`);
   }
   // Low-confidence page 13 is not searchable; the corrected page 14 is.
-  const found = (await core.handleSearch(R, { q: 'fetiche' })).body.hits.map((h) => h.pageno).sort();
+  const found = (await core.handleSearch(R, { q: 'fetiche' })).body.hits.map((h) => h.pageno).toSorted();
   assert.deepEqual(found, [2, 4]);
 
   const stats = Object.fromEntries((await R.all('SELECT name, value FROM stats')).map((r) => [r.name, JSON.parse(r.value)]));

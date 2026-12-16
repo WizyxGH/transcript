@@ -10,7 +10,7 @@
  */
 const path = require('path');
 const Database = require('better-sqlite3');
-const { DATA_DIR } = require('./db');
+const { DATA_DIR: _DATA_DIR } = require('./db');
 
 const { DATABASE_DIR, SCRATCH_DIR } = require('./config');
 const core = require('./searchcore');

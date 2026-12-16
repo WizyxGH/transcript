@@ -5,7 +5,7 @@
  */
 const express = require('express');
 const router = express.Router();
-const { getTranscriptionsDb, getCoaDb } = require('../db');
+const { getTranscriptionsDb, getCoaDb: _getCoaDb } = require('../db');
 
 /**
  * GET /api/transcriptions?code=eg%2FSM+1781A

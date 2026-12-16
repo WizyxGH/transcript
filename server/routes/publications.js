@@ -93,7 +93,7 @@ router.get('/top-issues', (req, res) => {
 router.get('/issues', (req, res) => {
   try {
     const db = getCoaDb();
-    const tdb = getTranscriptionsDb();
+    const _tdb = getTranscriptionsDb();
     const pubcode = req.query.pub;
     if (!pubcode) return res.status(400).json({ error: 'Missing pub query param' });
 
